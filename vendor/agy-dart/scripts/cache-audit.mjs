@@ -12,12 +12,23 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import {
+  auditSafetyMonitor,
+  formatSafetyAuditMarkdown
+} from "../context/lib/safety-monitor-audit.js";
 import { sha256Hex, stableSortObject, stableStringify } from "../context/lib/stable-json.js";
 
 const DEFAULT_TIMEOUT_MS = 4000;
 const SINGLE_RULE_WARN_TOKENS = 1500;
+const SINGLE_RULE_TRUNCATE_BYTES = 24000;
+const RULES_AGGREGATE_BUDGET_TOKENS = 20000;
 const TOTAL_PREFIX_WARN_TOKENS = 6000;
+const SINGLE_SKILL_FRONTMATTER_WARN_TOKENS = 250;
+const SINGLE_SKILL_BODY_WARN_TOKENS = 3000;
+const TOTAL_SKILLS_FRONTMATTER_WARN_TOKENS = 2000;
 const MCP_SCHEMA_WARN_TOKENS = 3000;
+const VALID_RULE_TRIGGERS = new Set(["always_on", "model_decision", "glob", "manual"]);
+const SKILL_AUX_DIR_NAMES = Object.freeze(["examples", "references", "resources", "scripts"]);
 
 const PENALTY_WEIGHTS = Object.freeze({
   critical: 20,
@@ -34,6 +45,7 @@ const PENALTY_CAPS = Object.freeze({
 const KNOWN_HOOK_EVENTS = new Set([
   "SessionStart",
   "PreInvocation",
+  "PostInvocation",
   "PreToolUse",
   "PostToolUse",
   "Stop",
@@ -43,7 +55,7 @@ const KNOWN_HOOK_EVENTS = new Set([
   "Notification"
 ]);
 
-const MID_SESSION_EVENTS = new Set(["PreInvocation", "PreToolUse", "PostToolUse"]);
+const MID_SESSION_EVENTS = new Set(["PreInvocation", "PostInvocation", "PreToolUse", "PostToolUse"]);
 const TOOL_MATCHER_EVENTS = new Set(["PreToolUse", "PostToolUse"]);
 
 const LEGACY_CONFLICTS_WITH_AGY_DART = Object.freeze([
@@ -100,6 +112,15 @@ function getHomeDir() {
 function normalizePathKey(p) {
   const resolved = path.resolve(p);
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function canonicalPathKey(p) {
+  const resolved = path.resolve(p);
+  let canonical = resolved;
+  try {
+    canonical = fs.realpathSync(resolved);
+  } catch {}
+  return process.platform === "win32" ? canonical.toLowerCase() : canonical;
 }
 
 function toPosixDisplay(p, baseDir = "") {
@@ -191,17 +212,437 @@ function measureTextStats(text) {
   };
 }
 
-function splitFrontmatter(markdown) {
-  const normalized = String(markdown || "");
-  const match = normalized.match(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/);
-  if (!match) {
-    return { frontmatter: "", body: normalized };
+const SKILL_FRONTMATTER_REQUIRED_ANY_KEYS = new Set(["name", "description"]);
+const UNQUOTED_YAML_KEY_RE = /^[A-Za-z0-9_.-]+$/;
+const BLOCK_SCALAR_HEADER_RE = /^[|>](?:[-+]|[1-9]|[-+][1-9]|[1-9][-+])?(?:[ \t]+#.*)?$/;
+const FORBIDDEN_PLAIN_SCALAR_START_RE = /^[\]\},@`]/;
+
+function scanQuotedScalar(text, startIdx, quote) {
+  let i = startIdx;
+  while (i < text.length) {
+    const ch = text[i];
+    if (quote === '"') {
+      if (ch === "\\") {
+        if (i + 1 >= text.length) {
+          return { closed: false, endIdx: text.length };
+        }
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        return { closed: true, endIdx: i + 1 };
+      }
+    } else if (ch === "'") {
+      if (text[i + 1] === "'") {
+        i += 2;
+        continue;
+      }
+      return { closed: true, endIdx: i + 1 };
+    }
+    i += 1;
+  }
+  return { closed: false, endIdx: text.length };
+}
+
+function isEmptyOrComment(tail) {
+  return /^[ \t]*(?:#.*)?$/.test(tail);
+}
+
+function stripPlainInlineComment(val) {
+  const idx = val.search(/[ \t]+#/);
+  return idx === -1 ? val.trimEnd() : val.slice(0, idx).trimEnd();
+}
+
+function isValidPlainScalarText(rawText) {
+  const cleaned = stripPlainInlineComment(rawText);
+  if (!cleaned) return true;
+  if (FORBIDDEN_PLAIN_SCALAR_START_RE.test(cleaned)) return false;
+  if (/:(?:[ \t]|$)/.test(cleaned)) return false;
+  return true;
+}
+
+function scanFlowCollection(text, startIdx, state) {
+  let i = startIdx;
+  while (i < text.length) {
+    const ch = text[i];
+    if (state.quote) {
+      const res = scanQuotedScalar(text, i, state.quote);
+      if (!res.closed) return { ok: true, closed: false };
+      state.quote = null;
+      const top = state.stack[state.stack.length - 1];
+      if (top) top.hasContent = true;
+      i = res.endIdx;
+      continue;
+    }
+    if (ch === "#" && (i === 0 || text[i - 1] === " " || text[i - 1] === "\t")) {
+      return { ok: true, closed: false };
+    }
+    if (ch === '"' || ch === "'") {
+      state.quote = ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "[" || ch === "{") {
+      const parent = state.stack[state.stack.length - 1];
+      if (parent) parent.hasContent = true;
+      state.stack.push({ kind: ch, hasColon: false, hasContent: false });
+      i += 1;
+      continue;
+    }
+    if (ch === "]" || ch === "}") {
+      const top = state.stack[state.stack.length - 1];
+      const expected = ch === "]" ? "[" : "{";
+      if (!top || top.kind !== expected) return { ok: false, closed: false };
+      if (top.kind === "{" && top.hasContent && !top.hasColon) return { ok: false, closed: false };
+      state.stack.pop();
+      i += 1;
+      if (state.stack.length === 0) {
+        return { ok: isEmptyOrComment(text.slice(i)), closed: true };
+      }
+      continue;
+    }
+    const top = state.stack[state.stack.length - 1];
+    if (!top) return { ok: false, closed: false };
+    if (ch === "," && top.kind === "{") {
+      if (top.hasContent && !top.hasColon) return { ok: false, closed: false };
+      top.hasColon = false;
+      top.hasContent = false;
+      i += 1;
+      continue;
+    }
+    if (ch === ":" && top.kind === "{") {
+      const next = text[i + 1];
+      const prev = i > 0 ? text[i - 1] : "";
+      if (
+        next === undefined ||
+        next === " " ||
+        next === "\t" ||
+        next === "," ||
+        next === "}" ||
+        prev === '"' ||
+        prev === "'"
+      ) {
+        top.hasColon = true;
+      }
+      top.hasContent = true;
+      i += 1;
+      continue;
+    }
+    if (ch !== " " && ch !== "\t") {
+      top.hasContent = true;
+    }
+    i += 1;
+  }
+  return { ok: true, closed: false };
+}
+
+function parseMappingEntry(trimmed) {
+  if (!trimmed) return null;
+  if (trimmed[0] === '"' || trimmed[0] === "'") {
+    const res = scanQuotedScalar(trimmed, 1, trimmed[0]);
+    if (!res.closed) return null;
+    const key = trimmed.slice(1, res.endIdx - 1);
+    const afterQuote = trimmed.slice(res.endIdx);
+    const colonMatch = afterQuote.match(/^[ \t]*:(?:[ \t]+([\s\S]*)|[ \t]*)$/);
+    if (!colonMatch || !key) return null;
+    return { key, rawVal: (colonMatch[1] || "").trimStart() };
+  }
+  if (/^[-?:,\[\]{}#&*!|>'"%@`]/.test(trimmed)) return null;
+  let colonIdx = -1;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (ch === "#" && i > 0 && (trimmed[i - 1] === " " || trimmed[i - 1] === "\t")) break;
+    if (ch === ":") {
+      const next = trimmed[i + 1];
+      if (next === undefined || next === " " || next === "\t") {
+        colonIdx = i;
+        break;
+      }
+    }
+  }
+  if (colonIdx <= 0) return null;
+  const key = trimmed.slice(0, colonIdx).trimEnd();
+  if (!UNQUOTED_YAML_KEY_RE.test(key)) return null;
+  const rawVal = trimmed.slice(colonIdx + 1).trimStart();
+  return { key, rawVal };
+}
+
+function validateYamlFrontmatter(inner, { mode = "skill" } = {}) {
+  const lines = String(inner || "").split(/\r?\n/);
+  const topLevelKeys = new Set();
+  const containerStack = [{ kind: "mapping", indent: 0, keys: topLevelKeys }];
+  let blockScalar = null;
+  let quotedScalar = null;
+  let flowState = null;
+  let activePlainScalar = null;
+
+  const parseValueExpr = (rawVal, ownerIndent, pushExpectValue) => {
+    if (!rawVal || rawVal.startsWith("#")) {
+      if (pushExpectValue) {
+        containerStack.push({ kind: "expect_value", keyIndent: ownerIndent });
+      }
+      return true;
+    }
+    if (rawVal[0] === "|" || rawVal[0] === ">") {
+      if (!BLOCK_SCALAR_HEADER_RE.test(rawVal)) return false;
+      const digitMatch = rawVal.match(/^[|>][+-]?([1-9])/);
+      const explicitIndent = digitMatch ? ownerIndent + Number(digitMatch[1]) : null;
+      blockScalar = { keyIndent: ownerIndent, explicitIndent, contentIndent: null };
+      return true;
+    }
+    if (rawVal[0] === '"' || rawVal[0] === "'") {
+      const res = scanQuotedScalar(rawVal, 1, rawVal[0]);
+      if (res.closed) {
+        return isEmptyOrComment(rawVal.slice(res.endIdx));
+      }
+      quotedScalar = { quote: rawVal[0], keyIndent: ownerIndent };
+      return true;
+    }
+    if (rawVal[0] === "[" || rawVal[0] === "{") {
+      const st = { stack: [], quote: null, keyIndent: ownerIndent };
+      const res = scanFlowCollection(rawVal, 0, st);
+      if (!res.ok) return false;
+      if (!res.closed) flowState = st;
+      return true;
+    }
+    if (!isValidPlainScalarText(rawVal)) return false;
+    activePlainScalar = { keyIndent: ownerIndent };
+    return true;
+  };
+
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const line = lines[idx];
+
+    if (blockScalar) {
+      if (/^[ \t]*$/.test(line)) continue;
+      let leadingSpaces = 0;
+      while (leadingSpaces < line.length && line[leadingSpaces] === " ") leadingSpaces += 1;
+      if (leadingSpaces > blockScalar.keyIndent) {
+        if (blockScalar.explicitIndent !== null) {
+          if (leadingSpaces < blockScalar.explicitIndent) return { ok: false, topLevelKeys };
+        } else if (blockScalar.contentIndent === null) {
+          blockScalar.contentIndent = leadingSpaces;
+        } else if (leadingSpaces < blockScalar.contentIndent) {
+          return { ok: false, topLevelKeys };
+        }
+        continue;
+      }
+      blockScalar = null;
+    }
+
+    if (/^[ \t]*$/.test(line)) continue;
+    if (/^ *\t/.test(line)) return { ok: false, topLevelKeys };
+
+    let indent = 0;
+    while (indent < line.length && line[indent] === " ") indent += 1;
+    const trimmed = line.slice(indent);
+
+    if (quotedScalar) {
+      if (indent <= quotedScalar.keyIndent) return { ok: false, topLevelKeys };
+      const res = scanQuotedScalar(trimmed, 0, quotedScalar.quote);
+      if (res.closed) {
+        if (!isEmptyOrComment(trimmed.slice(res.endIdx))) return { ok: false, topLevelKeys };
+        quotedScalar = null;
+      }
+      continue;
+    }
+
+    if (flowState) {
+      if (indent <= flowState.keyIndent) return { ok: false, topLevelKeys };
+      const res = scanFlowCollection(trimmed, 0, flowState);
+      if (!res.ok) return { ok: false, topLevelKeys };
+      if (res.closed) flowState = null;
+      continue;
+    }
+
+    if (trimmed.startsWith("#")) continue;
+
+    if (activePlainScalar) {
+      if (indent > activePlainScalar.keyIndent) {
+        if (!isValidPlainScalarText(trimmed)) return { ok: false, topLevelKeys };
+        continue;
+      }
+      activePlainScalar = null;
+    }
+
+    const isSeqItem = trimmed === "-" || /^-[ \t]/.test(trimmed);
+
+    while (containerStack.length > 1) {
+      const top = containerStack[containerStack.length - 1];
+      if (top.kind === "expect_value") {
+        if (indent > top.keyIndent || (indent === top.keyIndent && isSeqItem)) break;
+        containerStack.pop();
+        continue;
+      }
+      if (top.kind === "sequence") {
+        if (indent > top.indent || (indent === top.indent && isSeqItem)) break;
+        containerStack.pop();
+        continue;
+      }
+      if (top.kind === "mapping") {
+        if (indent >= top.indent) break;
+        containerStack.pop();
+        continue;
+      }
+      break;
+    }
+
+    const top = containerStack[containerStack.length - 1];
+
+    if (isSeqItem) {
+      if (top.kind === "expect_value") {
+        if (indent < top.keyIndent) return { ok: false, topLevelKeys };
+        containerStack.pop();
+        containerStack.push({ kind: "sequence", indent });
+      } else if (top.kind !== "sequence" || indent !== top.indent) {
+        return { ok: false, topLevelKeys };
+      }
+
+      const afterDash = trimmed.slice(1);
+      const wsMatch = afterDash.match(/^[ \t]*/);
+      const itemRest = afterDash.slice(wsMatch[0].length);
+      if (!itemRest || itemRest.startsWith("#")) {
+        containerStack.push({ kind: "expect_value", keyIndent: indent });
+        continue;
+      }
+      const itemIndent = indent + 1 + wsMatch[0].length;
+      const itemMap = parseMappingEntry(itemRest);
+      if (itemMap) {
+        const nestedKeys = new Set([itemMap.key]);
+        containerStack.push({ kind: "mapping", indent: itemIndent, keys: nestedKeys });
+        if (!parseValueExpr(itemMap.rawVal, itemIndent, true)) return { ok: false, topLevelKeys };
+      } else {
+        if (!parseValueExpr(itemRest, indent, false)) return { ok: false, topLevelKeys };
+      }
+      continue;
+    }
+
+    const entry = parseMappingEntry(trimmed);
+    if (entry) {
+      if (top.kind === "expect_value") {
+        if (indent <= top.keyIndent) return { ok: false, topLevelKeys };
+        containerStack.pop();
+        const nestedKeys = new Set([entry.key]);
+        containerStack.push({ kind: "mapping", indent, keys: nestedKeys });
+      } else if (top.kind === "mapping" && indent === top.indent) {
+        if (top.keys.has(entry.key)) return { ok: false, topLevelKeys };
+        top.keys.add(entry.key);
+      } else {
+        return { ok: false, topLevelKeys };
+      }
+      if (!parseValueExpr(entry.rawVal, indent, true)) return { ok: false, topLevelKeys };
+      continue;
+    }
+
+    if (top.kind === "expect_value" && indent > top.keyIndent) {
+      const ownerIndent = top.keyIndent;
+      containerStack.pop();
+      if (!parseValueExpr(trimmed, ownerIndent, false)) return { ok: false, topLevelKeys };
+      continue;
+    }
+
+    return { ok: false, topLevelKeys };
+  }
+
+  if (quotedScalar !== null || flowState !== null) {
+    return { ok: false, topLevelKeys };
+  }
+  if (topLevelKeys.size === 0) {
+    return { ok: false, topLevelKeys };
+  }
+  if (mode === "skill") {
+    const hasSkillMetaKey = [...topLevelKeys].some((k) => SKILL_FRONTMATTER_REQUIRED_ANY_KEYS.has(k));
+    if (!hasSkillMetaKey) {
+      return { ok: false, topLevelKeys };
+    }
+  }
+  return { ok: true, topLevelKeys };
+}
+
+export function splitFrontmatter(markdown, options = {}) {
+  const raw = String(markdown || "");
+  const normalized = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+  const match = normalized.match(
+    /^---[ \t]*\r?\n(?:(?:---|\.\.\.)[ \t]*(?:\r?\n|$)|([\s\S]*?)\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$))/
+  );
+  if (!match || match[1] === undefined) {
+    return { frontmatter: "", body: normalized, hasFrontmatter: false };
   }
   const frontmatter = match[0];
+  const validation = validateYamlFrontmatter(match[1], options);
+  if (!validation.ok) {
+    return { frontmatter: "", body: normalized, hasFrontmatter: false };
+  }
   return {
     frontmatter,
-    body: normalized.slice(frontmatter.length)
+    body: normalized.slice(frontmatter.length),
+    hasFrontmatter: true
   };
+}
+
+const IGNORED_SKILL_AUX_DIRS = new Set(["__pycache__", "node_modules"]);
+const IGNORED_SKILL_AUX_FILE_RE = /\.py[co]$/i;
+
+function inspectSkillAuxAssets(skillDir) {
+  const auxDirSet = new Set();
+  const recognizedSet = new Set(SKILL_AUX_DIR_NAMES);
+  let auxFileCount = 0;
+  let auxBytes = 0;
+  let auxTokens = 0;
+
+  if (!isDir(skillDir)) {
+    return { auxDirs: [], auxFileCount, auxBytes, auxTokens };
+  }
+
+  const walk = (curDir, depth, topDirName) => {
+    if (depth > 6) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(curDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => compareAscii(a.name, b.name));
+    for (const ent of entries) {
+      const lowerName = ent.name.toLowerCase();
+      if (ent.name.startsWith(".") || IGNORED_SKILL_AUX_DIRS.has(lowerName)) continue;
+      if (depth === 0 && lowerName === "skill.md") continue;
+      const full = path.join(curDir, ent.name);
+      let st;
+      try {
+        st = fs.lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        const nextTop = depth === 0 ? ent.name : topDirName;
+        walk(full, depth + 1, nextTop);
+      } else if (st.isFile()) {
+        if (IGNORED_SKILL_AUX_FILE_RE.test(ent.name)) continue;
+        auxFileCount += 1;
+        if (topDirName && recognizedSet.has(topDirName)) {
+          auxDirSet.add(topDirName);
+        }
+        if (st.size <= 2 * 1024 * 1024) {
+          try {
+            const buf = fs.readFileSync(full);
+            auxBytes += buf.length;
+            const probeLen = Math.min(buf.length, 4096);
+            const isBinary = buf.subarray(0, probeLen).includes(0);
+            auxTokens += isBinary ? estimateTokens(buf.length) : estimateTokens(buf.toString("utf8"));
+            continue;
+          } catch {}
+        }
+        auxBytes += st.size;
+        auxTokens += estimateTokens(st.size);
+      }
+    }
+  };
+
+  walk(skillDir, 0, null);
+  const auxDirs = SKILL_AUX_DIR_NAMES.filter((name) => auxDirSet.has(name));
+  return { auxDirs, auxFileCount, auxBytes, auxTokens };
 }
 
 function safeReadJson(filePath) {
@@ -242,7 +683,7 @@ function listMarkdownFiles(dir, maxDepth = 2) {
     }
     entries.sort((a, b) => compareAscii(a.name, b.name));
     for (const ent of entries) {
-      if (ent.name.startsWith(".") || ent.name === "node_modules") continue;
+      if (ent.name.startsWith(".") || IGNORED_SKILL_AUX_DIRS.has(ent.name.toLowerCase())) continue;
       const full = path.join(cur, ent.name);
       if (ent.isFile() && /\.md$/i.test(ent.name)) {
         out.push(full);
@@ -266,8 +707,9 @@ function listSkillFiles(skillsRoot) {
   entries.sort((a, b) => compareAscii(a.name, b.name));
   const out = [];
   for (const ent of entries) {
-    if (!ent.isDirectory() || ent.name.startsWith(".")) continue;
+    if (ent.name.startsWith(".") || IGNORED_SKILL_AUX_DIRS.has(ent.name.toLowerCase())) continue;
     const subDir = path.join(skillsRoot, ent.name);
+    if (!ent.isDirectory() && !(ent.isSymbolicLink() && isDir(subDir))) continue;
     const exact = path.join(subDir, "SKILL.md");
     if (isFile(exact)) {
       out.push({ skillName: ent.name, path: exact });
@@ -281,15 +723,17 @@ function listSkillFiles(skillsRoot) {
   return out;
 }
 
-function discoverPlugins(configDir, workspaceDir) {
+function discoverPlugins(configDir, workspaceDir, { workspaceOnly = false } = {}) {
   const disabledSet = new Set();
-  const cfgPath = path.join(configDir, "config.json");
-  if (isFile(cfgPath)) {
-    const parsed = safeReadJson(cfgPath);
-    if (parsed.ok && parsed.data && typeof parsed.data.plugins === "object" && parsed.data.plugins !== null) {
-      for (const [key, val] of Object.entries(parsed.data.plugins)) {
-        if (val && typeof val === "object" && val.enabled === false) {
-          disabledSet.add(key);
+  if (!workspaceOnly) {
+    const cfgPath = path.join(configDir, "config.json");
+    if (isFile(cfgPath)) {
+      const parsed = safeReadJson(cfgPath);
+      if (parsed.ok && parsed.data && typeof parsed.data.plugins === "object" && parsed.data.plugins !== null) {
+        for (const [key, val] of Object.entries(parsed.data.plugins)) {
+          if (val && typeof val === "object" && val.enabled === false) {
+            disabledSet.add(key);
+          }
         }
       }
     }
@@ -315,8 +759,13 @@ function discoverPlugins(configDir, workspaceDir) {
       if (seenPluginDirs.has(dirKey)) continue;
       seenPluginDirs.add(dirKey);
       let pluginName = ent.name;
-      const manifestPath = path.join(dir, "plugin.json");
-      if (isFile(manifestPath)) {
+      const manifestCandidates = [
+        path.join(dir, ".antigravity-plugin", "plugin.json"),
+        path.join(dir, ".gemini-plugin", "plugin.json"),
+        path.join(dir, "plugin.json")
+      ];
+      const manifestPath = manifestCandidates.find((p) => isFile(p)) || "";
+      if (manifestPath) {
         const mf = safeReadJson(manifestPath);
         if (mf.ok && typeof mf.data?.name === "string" && mf.data.name.trim()) {
           pluginName = mf.data.name.trim();
@@ -337,7 +786,9 @@ function discoverPlugins(configDir, workspaceDir) {
     }
   };
 
-  scanRoot(path.join(configDir, "plugins"), "plugin", true);
+  if (!workspaceOnly) {
+    scanRoot(path.join(configDir, "plugins"), "plugin", true);
+  }
   scanRoot(path.join(workspaceDir, ".agents", "plugins"), "workspace-plugin", false);
 
   return { activePlugins, disabledPlugins };
@@ -347,97 +798,61 @@ function discoverPlugins(configDir, workspaceDir) {
  * Check 1: Turn-0 Rules & Skill YAML Frontmatter Prefix Audit
  * ========================================================================== */
 
-function auditTurn0Prefix(configDir, workspaceDir, activePlugins, findings) {
-  const seen = new Set();
-  const items = [];
+function scanAndAuditSkills(configDir, workspaceDir, activePlugins, findings, seen = new Set(), { workspaceOnly = false } = {}) {
+  const skillItems = [];
 
-  const addRuleFile = (filePath, scope, baseDir) => {
-    if (!isFile(filePath)) return;
-    const key = normalizePathKey(filePath);
-    if (seen.has(key)) return;
+  const addSkillFile = ({ skillName, path: filePath }, scope, { legacyPath = false } = {}) => {
+    if (!isFile(filePath)) return null;
+    const key = canonicalPathKey(filePath);
+    if (seen.has(key)) return null;
     seen.add(key);
 
     let text;
     try {
       text = fs.readFileSync(filePath, "utf8");
     } catch {
-      return;
+      return null;
     }
-    const stats = measureTextStats(text);
-    const displayName = toPosixDisplay(filePath, baseDir);
-    items.push({
-      kind: "rule",
-      scope,
-      name: displayName,
-      path: path.resolve(filePath),
-      bytes: stats.bytes,
-      chars: stats.chars,
-      cjkChars: stats.cjkChars,
-      tokens: stats.tokens,
-      sha256: stats.sha256
-    });
-  };
-
-  const addSkillFile = ({ skillName, path: filePath }, scope) => {
-    if (!isFile(filePath)) return;
-    const key = normalizePathKey(filePath);
-    if (seen.has(key)) return;
-    seen.add(key);
-
-    let text;
-    try {
-      text = fs.readFileSync(filePath, "utf8");
-    } catch {
-      return;
-    }
-    const { frontmatter, body } = splitFrontmatter(text);
+    const { frontmatter, body, hasFrontmatter } = splitFrontmatter(text);
     const fmStats = measureTextStats(frontmatter);
     const bodyStats = measureTextStats(body);
-    items.push({
+    const aux = inspectSkillAuxAssets(path.dirname(filePath));
+    const entry = {
       kind: "skill_frontmatter",
       scope,
-      name: `skills/${skillName}/SKILL.md`,
+      skillName,
+      name: `skills/${skillName}/${path.basename(filePath)}`,
       path: path.resolve(filePath),
       bytes: fmStats.bytes,
       chars: fmStats.chars,
       cjkChars: fmStats.cjkChars,
       tokens: fmStats.tokens,
       sha256: fmStats.sha256,
+      hasFrontmatter,
       bodyBytes: bodyStats.bytes,
-      bodyTokens: bodyStats.tokens
-    });
+      bodyTokens: bodyStats.tokens,
+      auxDirs: aux.auxDirs,
+      auxFileCount: aux.auxFileCount,
+      auxBytes: aux.auxBytes,
+      auxTokens: aux.auxTokens,
+      legacyPath: Boolean(legacyPath)
+    };
+    skillItems.push(entry);
+    return entry;
   };
 
-  // Global configDir rules & skills
-  for (const f of listMarkdownFiles(path.join(configDir, "rules"))) {
-    addRuleFile(f, "global", configDir);
-  }
-  for (const s of listSkillFiles(path.join(configDir, "skills"))) {
-    addSkillFile(s, "global");
+  // Global configDir skills
+  if (!workspaceOnly) {
+    for (const s of listSkillFiles(path.join(configDir, "skills"))) {
+      addSkillFile(s, "global");
+    }
   }
 
-  // Active plugin rules & skills (both global & workspace plugins)
+  // Active plugin skills (both global & workspace plugins)
   for (const plugin of activePlugins) {
-    for (const f of listMarkdownFiles(path.join(plugin.dir, "rules"))) {
-      addRuleFile(f, plugin.scope, plugin.dir);
-    }
     for (const s of listSkillFiles(path.join(plugin.dir, "skills"))) {
       addSkillFile(s, plugin.scope);
     }
-  }
-
-  // Workspace always-loaded root rules
-  for (const rootFile of ["AGENTS.md", "GEMINI.md", "CLAUDE.md"]) {
-    const candidate = path.join(workspaceDir, rootFile);
-    if (isFile(candidate)) {
-      addRuleFile(candidate, "workspace", workspaceDir);
-    }
-  }
-  for (const f of listMarkdownFiles(path.join(workspaceDir, ".gemini", "rules"))) {
-    addRuleFile(f, "workspace", workspaceDir);
-  }
-  for (const f of listMarkdownFiles(path.join(workspaceDir, ".agents", "rules"))) {
-    addRuleFile(f, "workspace", workspaceDir);
   }
 
   // Workspace skills (support .agents/skills, .gemini/skills, and skills/)
@@ -451,13 +866,401 @@ function auditTurn0Prefix(configDir, workspaceDir, activePlugins, findings) {
     }
   }
 
+  // Legacy skill paths: <workspace>/.agent/skills/ and (when configDir basename === "config") <dirname(configDir)>/antigravity/skills/
+  const scanLegacySkillsRoot = (legacyRoot, scope, target, legacyDisplay, modernTarget) => {
+    const found = [];
+    for (const s of listSkillFiles(legacyRoot)) {
+      const added = addSkillFile(s, scope, { legacyPath: true });
+      if (added) found.push(added);
+    }
+    if (found.length > 0) {
+      const preview = found
+        .slice(0, 5)
+        .map((i) => i.skillName)
+        .join(", ");
+      const more = found.length > 5 ? `, +${found.length - 5} more` : "";
+      findings.push({
+        severity: "info",
+        code: "legacy_skill_path",
+        category: "prefix",
+        target,
+        message: `Found ${found.length} skill(s) in legacy path '${legacyDisplay}' (${preview}${more}).`,
+        recommendation: `Migrate skills from '${legacyDisplay}' to '${modernTarget}' so current host versions discover them consistently.`
+      });
+    }
+  };
+
+  scanLegacySkillsRoot(
+    path.join(workspaceDir, ".agent", "skills"),
+    "workspace-legacy",
+    "workspace:.agent/skills",
+    ".agent/skills/",
+    ".agents/skills/"
+  );
+
+  if (!workspaceOnly) {
+    const cfgBase = path.basename(configDir);
+    const isStandardConfigDir = process.platform === "win32" ? cfgBase.toLowerCase() === "config" : cfgBase === "config";
+    if (isStandardConfigDir) {
+      scanLegacySkillsRoot(
+        path.join(path.dirname(configDir), "antigravity", "skills"),
+        "global-legacy",
+        "global:antigravity/skills",
+        "antigravity/skills/",
+        "~/.gemini/config/skills/"
+      );
+    }
+  }
+
+  // Rank descending by Turn-0 frontmatter tokens, then bodyTokens desc, then deterministic path tie-break
+  skillItems.sort((a, b) =>
+    b.tokens !== a.tokens
+      ? b.tokens - a.tokens
+      : b.bodyTokens !== a.bodyTokens
+        ? b.bodyTokens - a.bodyTokens
+        : compareAscii(a.path, b.path)
+  );
+
+  let skillFrontmatterBytes = 0;
+  let skillFrontmatterChars = 0;
+  let skillFrontmatterTokens = 0;
+  let skillBodyBytes = 0;
+  let skillBodyTokens = 0;
+  let skillAuxFileCount = 0;
+  let skillAuxBytes = 0;
+  let skillAuxTokens = 0;
+  let progressiveSkillCount = 0;
+  let missingFrontmatterCount = 0;
+  let legacySkillCount = 0;
+
+  for (const item of skillItems) {
+    skillFrontmatterBytes += item.bytes;
+    skillFrontmatterChars += item.chars;
+    skillFrontmatterTokens += item.tokens;
+    skillBodyBytes += item.bodyBytes;
+    skillBodyTokens += item.bodyTokens;
+    skillAuxFileCount += item.auxFileCount;
+    skillAuxBytes += item.auxBytes;
+    skillAuxTokens += item.auxTokens;
+    if (item.auxDirs.length > 0) progressiveSkillCount += 1;
+    if (item.legacyPath) legacySkillCount += 1;
+
+    const target = `${item.scope}:${item.name}`;
+    if (!item.hasFrontmatter) {
+      missingFrontmatterCount += 1;
+      findings.push({
+        severity: "warn",
+        code: "missing_skill_frontmatter",
+        category: "prefix",
+        target,
+        message: `Skill '${item.name}' is missing a valid YAML frontmatter block (\`--- ... ---\`).`,
+        recommendation: `Add a concise YAML frontmatter header (\`name\` + 1-2 sentence \`description\`) at the top of '${item.name}' so hosts index it cleanly at Turn 0.`
+      });
+    } else if (item.tokens > SINGLE_SKILL_FRONTMATTER_WARN_TOKENS) {
+      const cjkNote = item.cjkChars > 0 ? ` (${item.cjkChars} CJK chars)` : "";
+      findings.push({
+        severity: "warn",
+        code: "oversized_skill_frontmatter",
+        category: "prefix",
+        target,
+        message: `Skill frontmatter '${item.name}' is ~${item.tokens} est. tokens${cjkNote}, exceeding the ${SINGLE_SKILL_FRONTMATTER_WARN_TOKENS}-token single-skill Turn-0 recommendation.`,
+        recommendation: `Compress the YAML \`description\` in '${item.name}' to a brief trigger summary and move usage details into the on-demand \`SKILL.md\` body.`
+      });
+    }
+
+    if (item.bodyTokens > SINGLE_SKILL_BODY_WARN_TOKENS) {
+      findings.push({
+        severity: "info",
+        code: "oversized_skill_body",
+        category: "prefix",
+        target,
+        message: `Skill body '${item.name}' is ~${item.bodyTokens} est. tokens (>${SINGLE_SKILL_BODY_WARN_TOKENS} recommendation), loading heavy context whenever invoked.`,
+        recommendation: `Split detailed playbooks, sample payloads, or deterministic helpers from '${item.name}' into on-demand \`references/\`, \`examples/\`, or \`scripts/\` subdirectories.`
+      });
+    }
+  }
+
+  if (skillFrontmatterTokens > TOTAL_SKILLS_FRONTMATTER_WARN_TOKENS) {
+    const topSkills = skillItems
+      .slice(0, 3)
+      .map((i) => `${i.name} (${i.tokens} tok)`)
+      .join(", ");
+    findings.push({
+      severity: "warn",
+      code: "excessive_skills_frontmatter",
+      category: "prefix",
+      target: "turn0-skills-frontmatter",
+      message: `Combined Turn-0 skill YAML frontmatter across ${skillItems.length} skill(s) is ~${skillFrontmatterTokens} est. tokens (>${TOTAL_SKILLS_FRONTMATTER_WARN_TOKENS} recommendation). Top contributors: ${topSkills}.`,
+      recommendation: "Shorten verbose YAML descriptions in top-contributing skills or disable/uninstall unused skills to lower Turn-0 prefix tax."
+    });
+  }
+
+  return {
+    skillItems,
+    skillCount: skillItems.length,
+    progressiveSkillCount,
+    missingFrontmatterCount,
+    legacySkillCount,
+    skillFrontmatterBytes,
+    skillFrontmatterChars,
+    skillFrontmatterTokens,
+    skillBodyBytes,
+    skillBodyTokens,
+    skillAuxFileCount,
+    skillAuxBytes,
+    skillAuxTokens
+  };
+}
+
+function listWorkspaceAncestorDirs(workspaceDir) {
+  const start = path.resolve(workspaceDir);
+  const chain = [start];
+  let cur = start;
+  let foundGit = false;
+  try {
+    if (fs.existsSync(path.join(cur, ".git"))) {
+      foundGit = true;
+    }
+  } catch {}
+  for (let depth = 0; !foundGit && depth < 10; depth++) {
+    const parent = path.dirname(cur);
+    if (!parent || parent === cur) break;
+    chain.push(parent);
+    try {
+      if (fs.existsSync(path.join(parent, ".git"))) {
+        foundGit = true;
+        break;
+      }
+    } catch {}
+    cur = parent;
+  }
+  return foundGit ? chain : [start];
+}
+
+function parseRuleFrontmatterMeta(frontmatterText) {
+  const lines = String(frontmatterText || "")
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .filter((l) => !/^---[ \t]*$|^\.\.\.[ \t]*$/.test(l));
+  let hasTriggerKey = false;
+  let trigger = "";
+  let description = "";
+  const stripQuotes = (s) => {
+    const t = s.trim();
+    if (t.length >= 2 && ((t[0] === '"' && t[t.length - 1] === '"') || (t[0] === "'" && t[t.length - 1] === "'"))) {
+      return t.slice(1, -1).trim();
+    }
+    return t;
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trigMatch = line.match(/^trigger\s*:\s*(.*)$/i);
+    if (trigMatch) {
+      hasTriggerKey = true;
+      trigger = stripQuotes(trigMatch[1].replace(/\s+#.*$/, "")).toLowerCase();
+      continue;
+    }
+    const descMatch = line.match(/^description\s*:\s*(.*)$/i);
+    if (descMatch) {
+      const rest = descMatch[1].trim();
+      if (rest === ">" || rest === ">-" || rest === "|" || rest === "|-") {
+        const block = [];
+        for (let j = i + 1; j < lines.length; j++) {
+          if (/^[ \t]+/.test(lines[j])) {
+            block.push(lines[j].trim());
+            i = j;
+          } else {
+            break;
+          }
+        }
+        description = block.join(" ").trim();
+      } else {
+        description = stripQuotes(rest);
+      }
+    }
+  }
+  return { hasTriggerKey, trigger, description };
+}
+
+function auditTurn0Prefix(configDir, workspaceDir, activePlugins, findings, { workspaceOnly = false } = {}) {
+  const seen = new Set();
+  const ruleItems = [];
+  const onDemandRules = [];
+  let invalidRuleCount = 0;
+
+  const addRuleFile = (filePath, scope, baseDir, { isStandalone = false } = {}) => {
+    if (!isFile(filePath)) return;
+    const key = canonicalPathKey(filePath);
+    if (seen.has(key)) return;
+    seen.add(key);
+
+    let text;
+    try {
+      text = fs.readFileSync(filePath, "utf8");
+    } catch {
+      return;
+    }
+    const fullStats = measureTextStats(text);
+    const displayName = toPosixDisplay(filePath, baseDir);
+    const baseUpper = path.basename(filePath).toUpperCase();
+    const isUnconditionalDoc =
+      isStandalone ||
+      baseUpper === "AGENTS.MD" ||
+      baseUpper === "GEMINI.MD" ||
+      baseUpper === "CLAUDE.MD";
+
+    let trigger = "always_on";
+    let loadMode = "always_on";
+    let turn0Stats = fullStats;
+    let invalidTrigger = false;
+
+    if (!isUnconditionalDoc) {
+      const fm = splitFrontmatter(text, { mode: "rule" });
+      if (fm.hasFrontmatter) {
+        const meta = parseRuleFrontmatterMeta(fm.frontmatter);
+        if (!meta.hasTriggerKey || !VALID_RULE_TRIGGERS.has(meta.trigger)) {
+          invalidTrigger = true;
+          trigger = meta.trigger || "missing";
+          loadMode = "invalid";
+          turn0Stats = { bytes: 0, chars: 0, cjkChars: 0, tokens: 0, sha256: fullStats.sha256 };
+        } else {
+          trigger = meta.trigger;
+          loadMode = meta.trigger;
+          if (meta.trigger === "model_decision") {
+            const pointerText = meta.description ? `${displayName}: ${meta.description}` : displayName;
+            turn0Stats = measureTextStats(pointerText);
+          } else if (meta.trigger === "glob" || meta.trigger === "manual") {
+            turn0Stats = { bytes: 0, chars: 0, cjkChars: 0, tokens: 0, sha256: fullStats.sha256 };
+          }
+        }
+      }
+    }
+
+    if (invalidTrigger) {
+      invalidRuleCount += 1;
+      findings.push({
+        severity: "warn",
+        code: "invalid_rule_trigger",
+        category: "prefix",
+        target: `${scope}:${displayName}`,
+        message: `Rule '${displayName}' has YAML frontmatter with missing or invalid trigger ('${trigger}'); Antigravity silently drops rules without a valid trigger (always_on, model_decision, glob, manual).`,
+        recommendation: `Set 'trigger: always_on', 'trigger: model_decision' (with description), 'trigger: glob', or 'trigger: manual' in '${displayName}' frontmatter.`
+      });
+      onDemandRules.push({
+        kind: "rule_invalid",
+        scope,
+        name: displayName,
+        path: path.resolve(filePath),
+        trigger,
+        bodyBytes: fullStats.bytes,
+        bodyTokens: fullStats.tokens,
+        sha256: fullStats.sha256
+      });
+      return;
+    }
+
+    if (loadMode === "glob" || loadMode === "manual") {
+      onDemandRules.push({
+        kind: "rule_on_demand",
+        scope,
+        name: displayName,
+        path: path.resolve(filePath),
+        trigger,
+        bodyBytes: fullStats.bytes,
+        bodyTokens: fullStats.tokens,
+        sha256: fullStats.sha256
+      });
+      return;
+    }
+
+    if (loadMode === "model_decision") {
+      onDemandRules.push({
+        kind: "rule_on_demand",
+        scope,
+        name: displayName,
+        path: path.resolve(filePath),
+        trigger,
+        bodyBytes: fullStats.bytes,
+        bodyTokens: fullStats.tokens,
+        sha256: fullStats.sha256
+      });
+    }
+
+    ruleItems.push({
+      kind: "rule",
+      scope,
+      name: displayName,
+      path: path.resolve(filePath),
+      trigger,
+      bytes: turn0Stats.bytes,
+      chars: turn0Stats.chars,
+      cjkChars: turn0Stats.cjkChars,
+      tokens: turn0Stats.tokens,
+      bodyBytes: fullStats.bytes,
+      bodyTokens: fullStats.tokens,
+      sha256: turn0Stats.sha256
+    });
+  };
+
+  // Global standalone rules (~/.gemini/config/{AGENTS,GEMINI}.md and ~/.gemini/{AGENTS,GEMINI}.md)
+  if (!workspaceOnly) {
+    for (const rootFile of ["AGENTS.md", "GEMINI.md"]) {
+      addRuleFile(path.join(configDir, rootFile), "global", configDir, { isStandalone: true });
+    }
+    const configBase = path.basename(path.resolve(configDir)).toLowerCase();
+    const configParent = path.dirname(path.resolve(configDir));
+    if (configBase === "config" && path.basename(configParent).toLowerCase() === ".gemini") {
+      for (const rootFile of ["AGENTS.md", "GEMINI.md"]) {
+        addRuleFile(path.join(configParent, rootFile), "global", configParent, { isStandalone: true });
+      }
+    }
+
+    // Global configDir rules
+    for (const f of listMarkdownFiles(path.join(configDir, "rules"))) {
+      addRuleFile(f, "global", configDir);
+    }
+  }
+
+  // Active plugin rules (both global & workspace plugins)
+  for (const plugin of activePlugins) {
+    for (const f of listMarkdownFiles(path.join(plugin.dir, "rules"))) {
+      addRuleFile(f, plugin.scope, plugin.dir);
+    }
+  }
+
+  // Workspace always-loaded & scoped rules (walking up to repo .git root when inside a repo)
+  const ancestorDirs = listWorkspaceAncestorDirs(workspaceDir);
+  for (const dir of ancestorDirs) {
+    for (const rootFile of ["AGENTS.md", "GEMINI.md", "CLAUDE.md"]) {
+      const candidate = path.join(dir, rootFile);
+      if (isFile(candidate)) {
+        addRuleFile(candidate, "workspace", workspaceDir, { isStandalone: true });
+      }
+    }
+    for (const agentsRootFile of ["AGENTS.md", "GEMINI.md"]) {
+      const candidate = path.join(dir, ".agents", agentsRootFile);
+      if (isFile(candidate)) {
+        addRuleFile(candidate, "workspace", workspaceDir, { isStandalone: true });
+      }
+    }
+    for (const f of listMarkdownFiles(path.join(dir, ".gemini", "rules"))) {
+      addRuleFile(f, "workspace", workspaceDir);
+    }
+    for (const f of listMarkdownFiles(path.join(dir, ".agents", "rules"))) {
+      addRuleFile(f, "workspace", workspaceDir);
+    }
+  }
+
+  // Scan and audit skills across global, plugin, workspace, and legacy paths
+  const skillAudit = scanAndAuditSkills(configDir, workspaceDir, activePlugins, findings, seen, { workspaceOnly });
+  const items = [...ruleItems, ...skillAudit.skillItems];
+
   // Rank descending by estimated tokens (deterministic path tie-break)
   items.sort((a, b) => (b.tokens !== a.tokens ? b.tokens - a.tokens : compareAscii(a.path, b.path)));
 
   let ruleCount = 0;
-  let skillCount = 0;
   let ruleTokens = 0;
-  let skillFrontmatterTokens = 0;
+  let alwaysOnRuleTokens = 0;
   let totalBytes = 0;
   let totalChars = 0;
 
@@ -467,24 +1270,50 @@ function auditTurn0Prefix(configDir, workspaceDir, activePlugins, findings) {
     if (item.kind === "rule") {
       ruleCount += 1;
       ruleTokens += item.tokens;
-      if (item.tokens > SINGLE_RULE_WARN_TOKENS) {
-        const cjkNote = item.cjkChars > 0 ? ` (${item.cjkChars} CJK chars)` : "";
-        findings.push({
-          severity: "warn",
-          code: "oversized_rule_file",
-          category: "prefix",
-          target: `${item.scope}:${item.name}`,
-          message: `Always-loaded rule '${item.name}' is ~${item.tokens} est. tokens${cjkNote}, exceeding the ${SINGLE_RULE_WARN_TOKENS}-token single-file recommendation.`,
-          recommendation: `Trim '${item.name}' to crisp routing/constraint bullets and move lengthy examples or playbooks into an on-demand SKILL.md body (only YAML frontmatter loads at Turn 0).`
-        });
+      if (item.trigger === "always_on") {
+        alwaysOnRuleTokens += item.tokens;
+        if (item.bytes > SINGLE_RULE_TRUNCATE_BYTES) {
+          findings.push({
+            severity: "warn",
+            code: "rule_truncation_limit",
+            category: "prefix",
+            target: `${item.scope}:${item.name}`,
+            message: `Always-loaded rule '${item.name}' is ${item.bytes.toLocaleString("en-US")} bytes, exceeding Antigravity's ${SINGLE_RULE_TRUNCATE_BYTES.toLocaleString("en-US")}-byte (24 KB) per-rule truncation cap.`,
+            recommendation: `Split '${item.name}' below 24 KB or move detailed guidance into an on-demand SKILL.md / model_decision rule so the tail is not silently truncated.`
+          });
+        }
+        if (item.tokens > SINGLE_RULE_WARN_TOKENS) {
+          const cjkNote = item.cjkChars > 0 ? ` (${item.cjkChars} CJK chars)` : "";
+          findings.push({
+            severity: "warn",
+            code: "oversized_rule_file",
+            category: "prefix",
+            target: `${item.scope}:${item.name}`,
+            message: `Always-loaded rule '${item.name}' is ~${item.tokens} est. tokens${cjkNote}, exceeding the ${SINGLE_RULE_WARN_TOKENS}-token single-file recommendation.`,
+            recommendation: `Trim '${item.name}' to crisp routing/constraint bullets and move lengthy examples or playbooks into an on-demand SKILL.md body (only YAML frontmatter loads at Turn 0).`
+          });
+        }
       }
-    } else {
-      skillCount += 1;
-      skillFrontmatterTokens += item.tokens;
     }
   }
 
-  const totalTokens = ruleTokens + skillFrontmatterTokens;
+  if (alwaysOnRuleTokens > RULES_AGGREGATE_BUDGET_TOKENS) {
+    findings.push({
+      severity: "warn",
+      code: "rules_aggregate_budget_exceeded",
+      category: "prefix",
+      target: "turn0-always-on-rules",
+      message: `Combined global & always_on rules consume ~${alwaysOnRuleTokens} est. tokens, exceeding Antigravity's ${RULES_AGGREGATE_BUDGET_TOKENS.toLocaleString("en-US")}-token aggregate rule budget (host demotes overflow rules to on-demand pointers).`,
+      recommendation: "Convert lower-priority rules to trigger: model_decision or glob, or move reference content into SKILL.md files."
+    });
+  }
+
+  const onDemandRuleCount = onDemandRules.filter((r) => r.kind === "rule_on_demand").length;
+  const onDemandRuleTokens = onDemandRules
+    .filter((r) => r.kind === "rule_on_demand")
+    .reduce((acc, r) => acc + r.bodyTokens, 0);
+
+  const totalTokens = ruleTokens + skillAudit.skillFrontmatterTokens;
   if (totalTokens > TOTAL_PREFIX_WARN_TOKENS) {
     const topNames = items
       .slice(0, 3)
@@ -503,16 +1332,32 @@ function auditTurn0Prefix(configDir, workspaceDir, activePlugins, findings) {
   return {
     thresholds: {
       singleRuleWarnTokens: SINGLE_RULE_WARN_TOKENS,
-      totalPrefixWarnTokens: TOTAL_PREFIX_WARN_TOKENS
+      singleRuleTruncateBytes: SINGLE_RULE_TRUNCATE_BYTES,
+      rulesAggregateBudgetTokens: RULES_AGGREGATE_BUDGET_TOKENS,
+      totalPrefixWarnTokens: TOTAL_PREFIX_WARN_TOKENS,
+      singleSkillFrontmatterWarnTokens: SINGLE_SKILL_FRONTMATTER_WARN_TOKENS,
+      singleSkillBodyWarnTokens: SINGLE_SKILL_BODY_WARN_TOKENS,
+      totalSkillsFrontmatterWarnTokens: TOTAL_SKILLS_FRONTMATTER_WARN_TOKENS
     },
     ruleCount,
-    skillCount,
+    onDemandRuleCount,
+    onDemandRuleTokens,
+    invalidRuleCount,
+    skillCount: skillAudit.skillCount,
+    progressiveSkillCount: skillAudit.progressiveSkillCount,
+    legacySkillCount: skillAudit.legacySkillCount,
     ruleTokens,
-    skillFrontmatterTokens,
+    alwaysOnRuleTokens,
+    skillFrontmatterTokens: skillAudit.skillFrontmatterTokens,
+    skillBodyTokens: skillAudit.skillBodyTokens,
+    skillAuxFileCount: skillAudit.skillAuxFileCount,
+    skillAuxBytes: skillAudit.skillAuxBytes,
+    skillAuxTokens: skillAudit.skillAuxTokens,
     totalTokens,
     totalBytes,
     totalChars,
-    items
+    items,
+    onDemandRules
   };
 }
 
@@ -556,8 +1401,17 @@ const WIN_TASKKILL_BIN =
     ? path.join(process.env.SystemRoot || process.env.WINDIR || "C:\\Windows", "System32", "taskkill.exe")
     : "taskkill";
 
-function killChildTree(child, usedShell) {
-  if (!child) return;
+function killChildTree(child, usedShell, onDone = null) {
+  let doneCalled = false;
+  const done = () => {
+    if (doneCalled) return;
+    doneCalled = true;
+    if (typeof onDone === "function") onDone();
+  };
+  if (!child) {
+    done();
+    return null;
+  }
   const fallbackKill = () => {
     if (child.exitCode === null) {
       try {
@@ -569,25 +1423,37 @@ function killChildTree(child, usedShell) {
     // On Windows, child.kill("SIGTERM") on a .cmd/.bat shell wrapper only kills outer cmd.exe
     // while setting child.signalCode = "SIGTERM" and leaving grandchild node.exe alive.
     // Always run taskkill /T /F when usedShell is true or child has not exited.
-    if (!usedShell && child.exitCode !== null) return;
+    if (!usedShell && child.exitCode !== null) {
+      done();
+      return null;
+    }
     try {
       const killer = spawn(WIN_TASKKILL_BIN, ["/PID", String(child.pid), "/T", "/F"], {
         stdio: "ignore",
         windowsHide: true
       });
-      killer.on("error", fallbackKill);
+      killer.on("error", () => {
+        fallbackKill();
+        done();
+      });
       killer.on("close", (code) => {
         if (code !== 0) fallbackKill();
+        done();
       });
-      killer.unref();
-      return;
+      return killer;
     } catch {
       fallbackKill();
-      return;
+      done();
+      return null;
     }
   }
-  if (child.exitCode !== null || child.signalCode !== null) return;
+  if (child.exitCode !== null || child.signalCode !== null) {
+    done();
+    return null;
+  }
   fallbackKill();
+  done();
+  return null;
 }
 
 /**
@@ -732,6 +1598,9 @@ function probeMcpServerOnce({ command, args, cwd, env, timeoutMs }) {
     let settled = false;
     let initSentToolsList = false;
     let pendingOutcome = null;
+    let childClosed = false;
+    let treeKillPending = false;
+    let activeKiller = null;
     let stderrSnippet = "";
     const parseState = { buf: Buffer.alloc(0), eof: false };
     const timers = [];
@@ -754,6 +1623,9 @@ function probeMcpServerOnce({ command, args, cwd, env, timeoutMs }) {
       try {
         child.unref();
       } catch {}
+      try {
+        activeKiller?.unref();
+      } catch {}
       resolve({
         ...outcome,
         durationMs: Date.now() - t0
@@ -767,12 +1639,26 @@ function probeMcpServerOnce({ command, args, cwd, env, timeoutMs }) {
         child.stdin?.end();
       } catch {}
 
-      if (child.exitCode !== null && !(process.platform === "win32" && needsShell)) {
+      const isWinShell = process.platform === "win32" && needsShell;
+      if ((childClosed || child.exitCode !== null) && !isWinShell) {
         finish(outcome);
         return;
       }
 
-      if (!(process.platform === "win32" && needsShell)) {
+      const startTreeKill = () => {
+        if (settled || treeKillPending) return;
+        if (child.exitCode === null || isWinShell) {
+          treeKillPending = true;
+          activeKiller = killChildTree(child, needsShell, () => {
+            treeKillPending = false;
+            if (!settled && (childClosed || child.exitCode !== null)) {
+              finish(outcome);
+            }
+          });
+        }
+      };
+
+      if (!isWinShell) {
         const termTimer = setTimeout(() => {
           if (child.exitCode === null && child.signalCode === null) {
             try {
@@ -784,17 +1670,19 @@ function probeMcpServerOnce({ command, args, cwd, env, timeoutMs }) {
         timers.push(termTimer);
       }
 
-      const killTimer = setTimeout(() => {
-        if (child.exitCode === null || (process.platform === "win32" && needsShell)) {
-          killChildTree(child, needsShell);
-        }
-      }, process.platform === "win32" && needsShell ? 120 : 220);
-      killTimer.unref();
-      timers.push(killTimer);
+      if (isWinShell && outcome?.status === "timeout") {
+        // Server already timed out: run taskkill /T /F immediately and wait for it to finish
+        // before resolving so grandchild processes cannot outlive cache-audit.mjs under load.
+        startTreeKill();
+      } else {
+        const killTimer = setTimeout(startTreeKill, isWinShell ? 120 : 220);
+        killTimer.unref();
+        timers.push(killTimer);
+      }
 
       const forceResolveTimer = setTimeout(() => {
         finish(outcome);
-      }, 450);
+      }, isWinShell ? 2500 : 450);
       forceResolveTimer.unref();
       timers.push(forceResolveTimer);
     };
@@ -883,15 +1771,20 @@ function probeMcpServerOnce({ command, args, cwd, env, timeoutMs }) {
     });
 
     child.on("close", (code, signal) => {
+      childClosed = true;
       if (pendingOutcome) {
-        finish(pendingOutcome);
+        if (!treeKillPending) {
+          finish(pendingOutcome);
+        }
         return;
       }
       // Flush any trailing line without newline
       parseState.eof = true;
       handleMessages(drainMcpMessages(parseState));
       if (pendingOutcome) {
-        finish(pendingOutcome);
+        if (!treeKillPending) {
+          finish(pendingOutcome);
+        }
         return;
       }
       const detail = stderrSnippet.trim() ? `: ${stderrSnippet.trim().slice(0, 240)}` : "";
@@ -910,7 +1803,7 @@ function probeMcpServerOnce({ command, args, cwd, env, timeoutMs }) {
       params: {
         protocolVersion: "2024-11-05",
         capabilities: {},
-        clientInfo: { name: "agy-dart-cache-audit", version: "1.3.0" }
+        clientInfo: { name: "agy-dart-cache-audit", version: "1.6.0" }
       }
     });
   });
@@ -930,7 +1823,18 @@ async function runWithConcurrency(items, limit, worker) {
   return results;
 }
 
-async function auditMcpServers(configDir, workspaceDir, activePlugins, { live, timeoutMs }, findings) {
+function isWorkspaceMcpScope(scope) {
+  const s = String(scope || "");
+  return s === "workspace" || s.startsWith("workspace-plugin");
+}
+
+async function auditMcpServers(
+  configDir,
+  workspaceDir,
+  activePlugins,
+  { live, timeoutMs, workspaceOnly = false, trustWorkspaceMcp = false },
+  findings
+) {
   const configSources = [];
   const seenConfigs = new Set();
 
@@ -942,9 +1846,14 @@ async function auditMcpServers(configDir, workspaceDir, activePlugins, { live, t
     configSources.push({ configPath: path.resolve(configPath), scope, pluginRoot: path.resolve(pluginRoot) });
   };
 
-  addConfig(path.join(configDir, "mcp_config.json"), "global", configDir);
+  if (!workspaceOnly) {
+    addConfig(path.join(configDir, "mcp_config.json"), "global", configDir);
+  }
   for (const plugin of activePlugins) {
     addConfig(path.join(plugin.dir, "mcp_config.json"), plugin.scope, plugin.dir);
+  }
+  for (const dir of listWorkspaceAncestorDirs(workspaceDir)) {
+    addConfig(path.join(dir, ".agents", "mcp_config.json"), "workspace", dir);
   }
   addConfig(path.join(workspaceDir, ".gemini", "mcp_config.json"), "workspace", workspaceDir);
 
@@ -981,7 +1890,13 @@ async function auditMcpServers(configDir, workspaceDir, activePlugins, { live, t
   }
 
   let tmpProbeDir = "";
-  const stdioCount = discovered.filter((d) => !d.entry.disabled && !isRemoteMcpEntry(d.entry) && Boolean(d.entry.command)).length;
+  const stdioCount = discovered.filter(
+    (d) =>
+      !d.entry.disabled &&
+      !isRemoteMcpEntry(d.entry) &&
+      Boolean(d.entry.command) &&
+      (trustWorkspaceMcp || !isWorkspaceMcpScope(d.scope))
+  ).length;
   if (live && stdioCount > 0) {
     tmpProbeDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-dart-cache-audit-"));
   }
@@ -1064,11 +1979,6 @@ async function auditMcpServers(configDir, workspaceDir, activePlugins, { live, t
       }
 
       const pluginDataDir = tmpProbeDir ? path.join(tmpProbeDir, `data-${idx}`) : os.tmpdir();
-      if (tmpProbeDir && live) {
-        try {
-          fs.mkdirSync(pluginDataDir, { recursive: true });
-        } catch {}
-      }
       const vars = {
         PLUGIN_ROOT: pluginRoot,
         PLUGIN_DATA: pluginDataDir,
@@ -1108,6 +2018,38 @@ async function auditMcpServers(configDir, workspaceDir, activePlugins, { live, t
           durationMs: 0,
           error: null
         };
+      }
+
+      if (!trustWorkspaceMcp && isWorkspaceMcpScope(scope)) {
+        return {
+          id,
+          name,
+          scope,
+          configPath,
+          transport: "stdio",
+          command,
+          status: "skipped_untrusted_workspace",
+          probeStatus: "skipped_untrusted_workspace",
+          toolCount: 0,
+          bytes: 0,
+          tokens: 0,
+          rawSha256: null,
+          rawSha256Run2: null,
+          canonicalSha256: null,
+          canonicalSha256Run2: null,
+          deterministic: null,
+          sortedByName: null,
+          canonicalKeys: null,
+          canonical: null,
+          durationMs: 0,
+          error: null
+        };
+      }
+
+      if (tmpProbeDir && live) {
+        try {
+          fs.mkdirSync(pluginDataDir, { recursive: true });
+        } catch {}
       }
 
       const childEnv = { ...process.env };
@@ -1191,6 +2133,33 @@ async function auditMcpServers(configDir, workspaceDir, activePlugins, { live, t
       const bytes = Buffer.byteLength(rawJson1, "utf8");
       const tokens = estimateTokens(rawJson1);
 
+      // Partition exposed tools into Turn-0 eager vs on-demand lazy catalog per Antigravity mcp_config.json spec
+      const enabledSet = Array.isArray(entry.enabledTools)
+        ? new Set(entry.enabledTools.map((t) => String(t)))
+        : null;
+      const disabledSet = Array.isArray(entry.disabledTools)
+        ? new Set(entry.disabledTools.map((t) => String(t)))
+        : new Set();
+      const toolCfgMap = entry.tools && typeof entry.tools === "object" && !Array.isArray(entry.tools) ? entry.tools : {};
+      const eagerTools = [];
+      const lazyTools = [];
+      for (const tool of run1.tools) {
+        const tName = typeof tool?.name === "string" ? tool.name : "";
+        if (enabledSet && !enabledSet.has(tName)) continue;
+        if (disabledSet.has(tName)) continue;
+        const tCfg = toolCfgMap[tName];
+        if (tCfg && (tCfg.disabled === true || tCfg.enabled === false)) continue;
+        if (tCfg && tCfg.eager === true) {
+          eagerTools.push(tool);
+        } else {
+          lazyTools.push(tool);
+        }
+      }
+      const eagerToolCount = eagerTools.length;
+      const lazyToolCount = lazyTools.length;
+      const eagerTokens = eagerTools.length > 0 ? estimateTokens(JSON.stringify(eagerTools)) : 0;
+      const lazyCatalogTokens = lazyTools.length > 0 ? estimateTokens(JSON.stringify(lazyTools)) : 0;
+
       return {
         id,
         name,
@@ -1200,8 +2169,12 @@ async function auditMcpServers(configDir, workspaceDir, activePlugins, { live, t
         command,
         status: deterministic ? "ok" : "non_deterministic",
         toolCount: run1.tools.length,
+        eagerToolCount,
+        lazyToolCount,
         bytes,
         tokens,
+        eagerTokens,
+        lazyCatalogTokens,
         rawSha256: rawSha1,
         rawSha256Run2: rawSha2,
         canonicalSha256: canonicalSha1,
@@ -1223,8 +2196,11 @@ async function auditMcpServers(configDir, workspaceDir, activePlugins, { live, t
     let nonDeterministicCount = 0;
     let skippedRemoteCount = 0;
     let skippedDisabledCount = 0;
+    let skippedUntrustedWorkspaceCount = 0;
     let errorCount = 0;
     let totalSchemaTokens = 0;
+    let totalEagerSchemaTokens = 0;
+    let totalLazyCatalogTokens = 0;
     let totalToolCount = 0;
 
     for (const s of servers) {
@@ -1234,6 +2210,18 @@ async function auditMcpServers(configDir, workspaceDir, activePlugins, { live, t
       }
       if (s.status === "skipped_disabled") {
         skippedDisabledCount += 1;
+        continue;
+      }
+      if (s.status === "skipped_untrusted_workspace") {
+        skippedUntrustedWorkspaceCount += 1;
+        findings.push({
+          severity: "info",
+          code: "untrusted_workspace_mcp_skipped",
+          category: "mcp",
+          target: s.id,
+          message: `Skipped live MCP probing for workspace-scoped server '${s.id}' (${s.scope}) to prevent executing untrusted workspace commands by default.`,
+          recommendation: `Inspect '${toPosixDisplay(s.configPath)}' first; if you trust this workspace, re-run with --trust-workspace-mcp to enable live tools/list verification.`
+        });
         continue;
       }
       if (s.status === "skipped_no_live" || s.status === "skipped_invalid") {
@@ -1254,6 +2242,8 @@ async function auditMcpServers(configDir, workspaceDir, activePlugins, { live, t
 
       probedCount += 1;
       totalSchemaTokens += s.tokens;
+      totalEagerSchemaTokens += s.eagerTokens || 0;
+      totalLazyCatalogTokens += s.lazyCatalogTokens || 0;
       totalToolCount += s.toolCount;
 
       if (s.deterministic === false) {
@@ -1287,14 +2277,14 @@ async function auditMcpServers(configDir, workspaceDir, activePlugins, { live, t
         }
       }
 
-      if (s.tokens > MCP_SCHEMA_WARN_TOKENS) {
+      if ((s.eagerTokens || 0) > MCP_SCHEMA_WARN_TOKENS) {
         findings.push({
           severity: "warn",
           code: "bloated_mcp_schema",
           category: "mcp",
           target: s.id,
-          message: `MCP server '${s.id}' exposes ${s.toolCount} tools consuming ~${s.tokens} est. Turn-0 tokens (>${MCP_SCHEMA_WARN_TOKENS} threshold).`,
-          recommendation: "Shorten verbose parameter descriptions, consolidate overlapping tools, or disable this MCP server when not actively needed."
+          message: `MCP server '${s.id}' loads ${s.eagerToolCount}/${s.toolCount} eager tool(s) consuming ~${s.eagerTokens} est. Turn-0 tokens (>${MCP_SCHEMA_WARN_TOKENS} threshold).`,
+          recommendation: "Remove eager: true from infrequent tools (Antigravity lazy-loads MCP tools by default), shorten verbose parameter descriptions, or disable unused tools."
         });
       }
     }
@@ -1304,14 +2294,18 @@ async function auditMcpServers(configDir, workspaceDir, activePlugins, { live, t
         serverSchemaWarnTokens: MCP_SCHEMA_WARN_TOKENS
       },
       liveProbed: Boolean(live),
+      trustWorkspaceMcp: Boolean(trustWorkspaceMcp),
       serverCount: servers.length,
       probedCount,
       deterministicCount,
       nonDeterministicCount,
       skippedRemoteCount,
       skippedDisabledCount,
+      skippedUntrustedWorkspaceCount,
       errorCount,
       totalSchemaTokens,
+      totalEagerSchemaTokens,
+      totalLazyCatalogTokens,
       totalToolCount,
       servers
     };
@@ -1957,10 +2951,200 @@ function extractReferencedIdentifiers(snippet, langGroup) {
   return ids;
 }
 
+const POST_COMPACT_COLD_BOUNDARY_RE =
+  /(?:post[_-]?compact|compact(?:ed|ion|episode|boundary|event|cycle|epoch|key|id|turn|seq)|after[_-]?compact|cold[_-]?boundary)/i;
+const LITERAL_SENTINEL_RE = /^(?:true|false|null|undefined|NaN|Infinity|-?\d+(?:\.\d+)?|""|''|``|"[^"]*"|'[^']*'|`[^`]*`)$/;
+const ONE_SHOT_NEGATED_GUARD_RE =
+  /!\s*(?:[\w$.]+\s*\.\s*has\s*\(|(?:already|has|was|is)?(?:Injected|Sent|Emitted|Handled|Applied|Seen|Recorded|Consumed|Done)\w*\b|[\w$.]*(?:dedup|seen|injected|emitted|consumed|handled)\w*)/i;
+const ONE_SHOT_PERSIST_RE =
+  /(?:\.\s*(?:set\w*|put\w*|save\w*|write\w*|mark\w*|record\w*|add|upsert\w*|persist\w*)\s*\(|\b(?:set|save|write|mark|record|persist)\w*\s*\(|\b[\w$.]*(?:last|prev|seen|injected|emitted|sent|consumed|dedup|handled)\w*\s*=(?!=))/i;
+
+function collectJsIfBlocks(stripped) {
+  const blocks = [];
+  const n = stripped.length;
+  let quote = null;
+  for (let i = 0; i < n; i++) {
+    const ch = stripped[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < n) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "i" && stripped[i + 1] === "f") {
+      const prevCh = i > 0 ? stripped[i - 1] : "";
+      const nextCh = i + 2 < n ? stripped[i + 2] : "";
+      if (/[\w$.]/.test(prevCh) || /[\w$]/.test(nextCh)) continue;
+      let p = i + 2;
+      while (p < n && /\s/.test(stripped[p])) p += 1;
+      if (stripped[p] !== "(") continue;
+      const closeParen = findMatchingDelimiter(stripped, p, "(", ")");
+      if (closeParen === -1) continue;
+      let b = closeParen + 1;
+      while (b < n && /\s/.test(stripped[b])) b += 1;
+      if (stripped[b] !== "{") continue;
+      const closeBrace = findMatchingDelimiter(stripped, b, "{", "}");
+      if (closeBrace === -1) continue;
+      let elseStart = -1;
+      let elseEnd = -1;
+      let e = closeBrace + 1;
+      while (e < n && /\s/.test(stripped[e])) e += 1;
+      if (
+        stripped.slice(e, e + 4) === "else" &&
+        !/[\w$]/.test(stripped[e + 4] || "")
+      ) {
+        let eb = e + 4;
+        while (eb < n && /\s/.test(stripped[eb])) eb += 1;
+        if (stripped[eb] === "{") {
+          const eClose = findMatchingDelimiter(stripped, eb, "{", "}");
+          if (eClose !== -1) {
+            elseStart = eb;
+            elseEnd = eClose;
+          }
+        }
+      }
+      blocks.push({
+        cond: stripped.slice(p + 1, closeParen),
+        bodyStart: b,
+        bodyEnd: closeBrace,
+        elseStart,
+        elseEnd
+      });
+    }
+  }
+  return blocks;
+}
+
+function hasPositiveColdBoundaryCondition(cond) {
+  if (!cond) return false;
+  const re = new RegExp(POST_COMPACT_COLD_BOUNDARY_RE.source, "gi");
+  let m;
+  while ((m = re.exec(cond)) !== null) {
+    // Expand to full identifier/member token boundaries
+    let tokStart = m.index;
+    while (tokStart > 0 && /[\w$.]/.test(cond[tokStart - 1])) tokStart -= 1;
+    let tokEnd = m.index + m[0].length;
+    while (tokEnd < cond.length && /[\w$]/.test(cond[tokEnd])) tokEnd += 1;
+    // Reject directly negated tokens (e.g. `!isPendingCompact`)
+    let before = tokStart - 1;
+    while (before >= 0 && /\s/.test(cond[before])) before -= 1;
+    if (before >= 0 && cond[before] === "!" && cond[before - 1] !== "!") {
+      continue;
+    }
+    // Reject explicit false checks (e.g. `compacted === false`)
+    const after = cond.slice(tokEnd).trimStart();
+    if (/^===?\s*(?:false|null|undefined|0)\b/.test(after)) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+function hasOneShotDedupCondition(cond) {
+  if (!cond) return false;
+  if (ONE_SHOT_NEGATED_GUARD_RE.test(cond)) return true;
+  // Compare two non-literal expressions with !== or != (e.g. `prevEpisode !== currentEpisode`)
+  const neqRe = /([\w$.]+(?:\([^()]*\))?)\s*!==?\s*([\w$.]+(?:\([^()]*\))?)/g;
+  let m;
+  while ((m = neqRe.exec(cond)) !== null) {
+    const lhs = m[1].trim();
+    const rhs = m[2].trim();
+    if (!LITERAL_SENTINEL_RE.test(lhs) && !LITERAL_SENTINEL_RE.test(rhs)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function extractActiveBranchCode(stripped, block, writePos, allIfBlocks) {
+  // Mask out inner `if`/`else` sibling branches inside `block` that do NOT enclose `writePos`,
+  // so persistence calls in unexecuted sibling branches cannot satisfy the active write path.
+  const excludedRanges = [];
+  for (const inner of allIfBlocks) {
+    if (inner === block) continue;
+    if (inner.bodyStart <= block.bodyStart || inner.bodyEnd >= block.bodyEnd) continue;
+    const inIfBody = writePos > inner.bodyStart && writePos < inner.bodyEnd;
+    const inElseBody =
+      inner.elseStart !== -1 && writePos > inner.elseStart && writePos < inner.elseEnd;
+    if (!inIfBody) {
+      excludedRanges.push([inner.bodyStart, inner.bodyEnd]);
+    }
+    if (inner.elseStart !== -1 && !inElseBody && inner.elseEnd < block.bodyEnd) {
+      excludedRanges.push([inner.elseStart, inner.elseEnd]);
+    }
+  }
+  excludedRanges.sort((a, b) => a[0] - b[0]);
+  let out = "";
+  let cursor = block.bodyStart + 1;
+  for (const [start, end] of excludedRanges) {
+    if (start < cursor) {
+      cursor = Math.max(cursor, end + 1);
+      continue;
+    }
+    out += stripped.slice(cursor, start);
+    cursor = Math.max(cursor, end + 1);
+  }
+  if (cursor < block.bodyEnd) {
+    out += stripped.slice(cursor, block.bodyEnd);
+  }
+  return out;
+}
+
+function enclosingObjectContainsUserMarkdown(stripped, pos) {
+  let depth = 0;
+  let openBrace = -1;
+  for (let k = pos; k >= 0; k--) {
+    const ch = stripped[k];
+    if (ch === "}") depth += 1;
+    else if (ch === "{") {
+      if (depth === 0) {
+        openBrace = k;
+        break;
+      }
+      depth -= 1;
+    }
+  }
+  if (openBrace === -1) return false;
+  const closeBrace = findMatchingDelimiter(stripped, openBrace, "{", "}");
+  if (closeBrace === -1) return false;
+  return /\buser_markdown\b/.test(stripped.slice(openBrace + 1, closeBrace));
+}
+
+function isStructuralPostCompactColdBoundaryWrite(stripped, writePos, ifBlocks, langGroup) {
+  if (langGroup !== "js" && langGroup !== "all") return false;
+  if (!Number.isInteger(writePos) || writePos < 0 || !Array.isArray(ifBlocks) || ifBlocks.length === 0) {
+    return false;
+  }
+  if (enclosingObjectContainsUserMarkdown(stripped, writePos)) {
+    return false;
+  }
+  const enclosing = ifBlocks.filter((b) => writePos > b.bodyStart && writePos < b.bodyEnd);
+  if (enclosing.length === 0) return false;
+
+  const hasColdBoundaryGate = enclosing.some((b) => hasPositiveColdBoundaryCondition(b.cond));
+  if (!hasColdBoundaryGate) return false;
+
+  // Require an enclosing one-shot dedup guard AND a persistence write on the active branch
+  const dedupBlocks = enclosing.filter((b) => hasOneShotDedupCondition(b.cond));
+  if (dedupBlocks.length === 0) return false;
+
+  const innermostDedupBlock = dedupBlocks[dedupBlocks.length - 1];
+  const activeBranchCode = extractActiveBranchCode(stripped, innermostDedupBlock, writePos, ifBlocks);
+  return ONE_SHOT_PERSIST_RE.test(activeBranchCode);
+}
+
 /**
  * Statically inspect a hook script (JS/MJS/TS/SH/PS1 or inline command) for:
  *  - non-empty `systemMessage` writes (cache prefix mutation risk on mid-session hooks)
  *  - Antigravity UI-only pattern (`systemMessage: ""` + `user_markdown` -> SAFE!)
+ *  - one-shot cold-boundary post-compaction anchor writes (structural contract -> SAFE when non-volatile)
  *  - dynamic timestamp / UUID / random injection flowing into `systemMessage`
  */
 export function inspectHookSource(source, ext = ".mjs") {
@@ -1989,7 +3173,7 @@ export function inspectHookSource(source, ext = ".mjs") {
           continue;
         }
         if (inner.trim()) {
-          nonEmptyExprs.push(inner.trim());
+          nonEmptyExprs.push({ expr: inner.trim(), pos: m.index });
         }
         continue;
       }
@@ -2011,7 +3195,7 @@ export function inspectHookSource(source, ext = ".mjs") {
 
     // Special case for shell JSON lines like `echo '{"systemMessage": "'"$(date)"'"}'` where
     // the closing `}` terminated `expr` early if outer quote wasn't opened inside `expr`
-    nonEmptyExprs.push(expr);
+    nonEmptyExprs.push({ expr, pos: m.index });
   }
 
   // 2. JS/TS shorthand object property: `{ systemMessage }` (excluding destructuring `const { systemMessage } = ...`)
@@ -2036,20 +3220,29 @@ export function inspectHookSource(source, ext = ".mjs") {
           }
         }
       }
-      nonEmptyExprs.push("systemMessage");
+      nonEmptyExprs.push({ expr: "systemMessage", pos: m.index });
     }
   }
 
   // 3. Check whether an identifier assigned to `systemMessage` is purely an empty string literal
+  //    or a structurally verified one-shot post-compaction cold-boundary anchor (fires only once
+  //    right after compaction, never mid-session).
   const symbolTable = buildLocalSymbolTable(stripped, langGroup);
+  const ifBlocks = langGroup === "js" || langGroup === "all" ? collectJsIfBlocks(stripped) : [];
   const filteredNonEmptyExprs = [];
-  for (const expr of nonEmptyExprs) {
+  const postCompactAnchorExprs = [];
+  for (const item of nonEmptyExprs) {
+    const { expr, pos } = item;
     if (/^[A-Za-z_$][\w$]*$/.test(expr) && symbolTable.has(expr)) {
       const defs = symbolTable.get(expr);
       if (defs.length > 0 && defs.every((d) => /^(?:""|''|``)$/.test(d.trim()))) {
         hasEmptySystemMessage = true;
         continue;
       }
+    }
+    if (isStructuralPostCompactColdBoundaryWrite(stripped, pos, ifBlocks, langGroup)) {
+      postCompactAnchorExprs.push(expr);
+      continue;
     }
     filteredNonEmptyExprs.push(expr);
   }
@@ -2059,8 +3252,9 @@ export function inspectHookSource(source, ext = ".mjs") {
 
   // 4. Bounded 3-hop dataflow taint analysis from non-empty systemMessage expressions -> volatile patterns
   const matchedDynamic = new Set();
-  if (writesNonEmptySystemMessage) {
-    const queue = filteredNonEmptyExprs.map((text) => ({ text, depth: 0 }));
+  const taintCandidates = [...filteredNonEmptyExprs, ...postCompactAnchorExprs];
+  if (taintCandidates.length > 0) {
+    const queue = taintCandidates.map((text) => ({ text, depth: 0 }));
     const visitedIds = new Set();
 
     while (queue.length > 0) {
@@ -2087,6 +3281,7 @@ export function inspectHookSource(source, ext = ".mjs") {
     hasEmptySystemMessage,
     hasUserMarkdown,
     writesNonEmptySystemMessage,
+    postCompactColdBoundarySafe: postCompactAnchorExprs.length > 0,
     injectsDynamicSystemMessage: dynamicPatterns.length > 0,
     dynamicPatterns
   };
@@ -2192,7 +3387,26 @@ function resolveHookTarget(rawCommand, baseDir, workspaceDir) {
       }
     } else {
       if (INLINE_CODE_FLAGS.has(tok) && idx + 1 < tokens.length) {
-        return { kind: "inline", scriptPath: null, inlineCode: tokens[idx + 1] };
+        const inlineSnippet = tokens.slice(idx + 1).join(" ");
+        const polyglotHookMatch = rawCommand.match(
+          /s0=\/([A-Za-z0-9_.-]+)\/\.source;s1=\/([A-Za-z0-9_.-]+\.(?:m?js|cjs))\/\.source/
+        );
+        if (polyglotHookMatch && polyglotHookMatch[1] && polyglotHookMatch[2]) {
+          const candidateAbs = path.resolve(baseDir, polyglotHookMatch[1], polyglotHookMatch[2]);
+          if (isFile(candidateAbs)) {
+            return { kind: "script", scriptPath: candidateAbs, inlineCode: null };
+          }
+        }
+        const bootstrapHookMatch = inlineSnippet.match(
+          /\br\s*=\s*['"](\.?\/?hooks\/[A-Za-z0-9_./-]+\.(?:m?js|cjs))['"]/
+        );
+        if (bootstrapHookMatch && bootstrapHookMatch[1]) {
+          const candidateAbs = path.resolve(baseDir, bootstrapHookMatch[1]);
+          if (isFile(candidateAbs)) {
+            return { kind: "script", scriptPath: candidateAbs, inlineCode: null };
+          }
+        }
+        return { kind: "inline", scriptPath: null, inlineCode: inlineSnippet };
       }
       if (VALUE_FLAGS.has(tok)) {
         idx += 2;
@@ -2267,7 +3481,7 @@ function parseHooksConfig(data) {
   return extracted;
 }
 
-function auditHooksAndPlugins(configDir, workspaceDir, activePlugins, disabledPlugins, findings) {
+function auditHooksAndPlugins(configDir, workspaceDir, activePlugins, disabledPlugins, findings, { workspaceOnly = false } = {}) {
   // 1. Plugin conflict & duplicate install detection
   const conflicts = [];
   const activeByName = new Map();
@@ -2329,9 +3543,14 @@ function auditHooksAndPlugins(configDir, workspaceDir, activePlugins, disabledPl
     hookConfigs.push({ configPath: path.resolve(configPath), scope, baseDir: path.resolve(baseDir) });
   };
 
-  addHookConfig(path.join(configDir, "hooks.json"), "global", configDir);
+  if (!workspaceOnly) {
+    addHookConfig(path.join(configDir, "hooks.json"), "global", configDir);
+  }
   for (const plugin of activePlugins) {
     addHookConfig(path.join(plugin.dir, "hooks.json"), plugin.scope, plugin.dir);
+  }
+  for (const dir of listWorkspaceAncestorDirs(workspaceDir)) {
+    addHookConfig(path.join(dir, ".agents", "hooks.json"), "workspace", dir);
   }
   addHookConfig(path.join(workspaceDir, ".gemini", "hooks.json"), "workspace", workspaceDir);
 
@@ -2469,6 +3688,207 @@ function auditHooksAndPlugins(configDir, workspaceDir, activePlugins, disabledPl
   };
 }
 
+function parseAgentFrontmatterMeta(markdown) {
+  const raw = String(markdown || "");
+  const normalized = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+  const match = normalized.match(/^---[ \t]*\r?\n([\s\S]*?)\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/);
+  if (!match) {
+    return { hasFrontmatter: false, name: "", description: "" };
+  }
+  const lines = match[1].replace(/\r\n/g, "\n").split("\n");
+  let name = "";
+  let description = "";
+  const parseScalar = (rawVal) => {
+    const trimmed = String(rawVal || "").trim();
+    if (!trimmed) return "";
+    if (trimmed[0] === '"' || trimmed[0] === "'") {
+      const q = trimmed[0];
+      const res = scanQuotedScalar(trimmed, 1, q);
+      if (res.closed) {
+        const inner = trimmed.slice(1, res.endIdx - 1);
+        return q === "'" ? inner.replace(/''/g, "'").trim() : inner.trim();
+      }
+      return trimmed.slice(1).trim();
+    }
+    return stripPlainInlineComment(trimmed).trim();
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^[ \t]/.test(line)) continue;
+    const nameMatch = line.match(/^name[ \t]*:[ \t]*(.*)$/);
+    if (nameMatch) {
+      name = parseScalar(nameMatch[1]);
+      continue;
+    }
+    const descMatch = line.match(/^description[ \t]*:[ \t]*(.*)$/);
+    if (descMatch) {
+      const rest = descMatch[1].trim();
+      if (BLOCK_SCALAR_HEADER_RE.test(rest)) {
+        const block = [];
+        for (let j = i + 1; j < lines.length; j++) {
+          if (/^[ \t]+/.test(lines[j])) {
+            block.push(lines[j].trim());
+            i = j;
+          } else if (lines[j].trim() === "") {
+            i = j;
+          } else {
+            break;
+          }
+        }
+        description = block.join(" ").trim();
+      } else {
+        description = parseScalar(rest);
+      }
+    }
+  }
+  return { hasFrontmatter: true, name, description };
+}
+
+function auditCustomAgents(configDir, workspaceDir, activePlugins, findings, { workspaceOnly = false } = {}) {
+  const seen = new Set();
+  const items = [];
+  let activeCount = 0;
+  let deprecatedCount = 0;
+
+  const addAgentFile = (filePath, scope, target, pluginName = null) => {
+    if (!isFile(filePath)) return;
+    const key = canonicalPathKey(filePath);
+    if (seen.has(key)) return;
+    seen.add(key);
+
+    let text;
+    try {
+      text = fs.readFileSync(filePath, "utf8");
+    } catch {
+      return;
+    }
+    const meta = parseAgentFrontmatterMeta(text);
+    const agentName = meta.name || path.basename(filePath, path.extname(filePath));
+    const description = meta.description || "";
+    const deprecated = description.trim().startsWith("DEPRECATED");
+
+    items.push({
+      name: agentName,
+      description,
+      deprecated,
+      scope,
+      target,
+      path: path.resolve(filePath),
+      ...(pluginName ? { plugin: pluginName } : {})
+    });
+
+    if (deprecated) {
+      deprecatedCount += 1;
+      findings.push({
+        severity: "info",
+        category: "agents",
+        code: "deprecated_custom_agent_placeholder",
+        target,
+        message: `Custom agent '${agentName}' is a DEPRECATED compatibility placeholder retained for self-update safety (still visible in host discovery; Antigravity 1.5.17+ charges ~4x quota for custom/plugin agents, #1890).`,
+        recommendation: `Keep '${agentName}' uninvoked (use default Agent or built-in 'research' / 'self' at 1x quota) and remove it once the plugin's deprecation window completes.`
+      });
+    } else {
+      activeCount += 1;
+      findings.push({
+        severity: "warn",
+        category: "agents",
+        code: "custom_agent_quota_multiplier",
+        target,
+        message: `Active custom/plugin agent '${agentName}' detected. Since Antigravity 1.5.17+ (#1890), custom and plugin agents (and their subagents) incur ~4x quota consumption compared to default or built-in agents.`,
+        recommendation: `Move instructions to AGENTS.md / GEMINI.md or SKILL.md and switch to the default Agent or built-in 'self' / 'research' (1x standard quota) instead of '${agentName}'.`
+      });
+    }
+  };
+
+  // 1. Workspace custom agents & workspace plugins (walk up to repo .git root)
+  const resolvedWorkspace = path.resolve(workspaceDir);
+  const ancestorDirs = listWorkspaceAncestorDirs(workspaceDir);
+  const formatWorkspaceRel = (filePath, dir) =>
+    normalizePathKey(dir) === normalizePathKey(resolvedWorkspace)
+      ? toPosixDisplay(filePath, resolvedWorkspace)
+      : path.relative(resolvedWorkspace, filePath).replace(/\\/g, "/");
+
+  for (const dir of ancestorDirs) {
+    for (const f of listMarkdownFiles(path.join(dir, ".agents", "agents"), 2)) {
+      addAgentFile(f, "workspace", `workspace:${formatWorkspaceRel(f, dir)}`);
+    }
+    for (const f of listMarkdownFiles(path.join(dir, ".gemini", "agents"), 2)) {
+      addAgentFile(f, "workspace", `workspace:${formatWorkspaceRel(f, dir)}`);
+    }
+    for (const f of listMarkdownFiles(path.join(dir, ".agent", "agents"), 2)) {
+      addAgentFile(f, "workspace-legacy", `workspace-legacy:${formatWorkspaceRel(f, dir)}`);
+    }
+    const wsPluginsRoot = path.join(dir, ".agents", "plugins");
+    if (isDir(wsPluginsRoot)) {
+      let entries = [];
+      try {
+        entries = fs.readdirSync(wsPluginsRoot, { withFileTypes: true });
+      } catch {}
+      entries.sort((a, b) => compareAscii(a.name, b.name));
+      for (const ent of entries) {
+        if (!ent.isDirectory() || ent.name.startsWith(".")) continue;
+        const pDir = path.join(wsPluginsRoot, ent.name);
+        let pluginName = ent.name;
+        for (const mfPath of [
+          path.join(pDir, ".antigravity-plugin", "plugin.json"),
+          path.join(pDir, ".gemini-plugin", "plugin.json"),
+          path.join(pDir, "plugin.json")
+        ]) {
+          if (isFile(mfPath)) {
+            const mf = safeReadJson(mfPath);
+            if (mf.ok && typeof mf.data?.name === "string" && mf.data.name.trim()) {
+              pluginName = mf.data.name.trim();
+            }
+            break;
+          }
+        }
+        for (const f of listMarkdownFiles(path.join(pDir, "agents"), 2)) {
+          const rel = toPosixDisplay(f, pDir);
+          addAgentFile(f, `workspace-plugin:${pluginName}`, `workspace-plugin:${pluginName}/${rel}`, pluginName);
+        }
+      }
+    }
+  }
+
+  // 2. Active plugins (global & workspace plugins already scoped by discoverPlugins)
+  for (const plugin of activePlugins) {
+    const isWorkspacePlugin = plugin.scope.startsWith("workspace-plugin:");
+    if (workspaceOnly && !isWorkspacePlugin) continue;
+    const prefix = isWorkspacePlugin ? "workspace-plugin" : "plugin";
+    for (const f of listMarkdownFiles(path.join(plugin.dir, "agents"), 2)) {
+      const rel = toPosixDisplay(f, plugin.dir);
+      addAgentFile(f, plugin.scope, `${prefix}:${plugin.name}/${rel}`, plugin.name);
+    }
+  }
+
+  // 3. Global standalone custom agents (~/.gemini/config/agents/*.md & ~/.agents/agents/*.md)
+  if (!workspaceOnly) {
+    for (const f of listMarkdownFiles(path.join(configDir, "agents"), 2)) {
+      const rel = toPosixDisplay(f, configDir);
+      addAgentFile(f, "global", `global:${rel}`);
+    }
+    const resolvedCfg = path.resolve(configDir);
+    const cfgBase = path.basename(resolvedCfg).toLowerCase();
+    const cfgParent = path.dirname(resolvedCfg);
+    if (cfgBase === "config" && path.basename(cfgParent).toLowerCase() === ".gemini") {
+      const homeRoot = path.dirname(cfgParent);
+      for (const f of listMarkdownFiles(path.join(homeRoot, ".agents", "agents"), 2)) {
+        const rel = toPosixDisplay(f, homeRoot);
+        addAgentFile(f, "global", `global:${rel}`);
+      }
+    }
+  }
+
+  items.sort((a, b) => compareAscii(a.target, b.target) || compareAscii(a.path, b.path));
+
+  return {
+    agentCount: items.length,
+    activeCount,
+    deprecatedCount,
+    items
+  };
+}
+
 /* ============================================================================
  * Check 4: Deterministic Health Score & Markdown Report
  * ========================================================================== */
@@ -2535,27 +3955,277 @@ function mdCell(text) {
     .replace(/\r?\n/g, " ");
 }
 
+function formatBytesCompact(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function classifyFindingScopeGroup(finding, workspaceDir, { workspaceOnly = false } = {}) {
+  if (finding?.scopeGroup === "workspace" || finding?.scopeGroup === "global") {
+    return finding.scopeGroup;
+  }
+  const target = String(finding?.target || "");
+  if (
+    target.startsWith("workspace:") ||
+    target.startsWith("workspace/") ||
+    target.startsWith("workspace-plugin:") ||
+    target.startsWith("workspace-legacy:")
+  ) {
+    return "workspace";
+  }
+  if (
+    target.startsWith("global:") ||
+    target.startsWith("global/") ||
+    target.startsWith("global-legacy:") ||
+    target.startsWith("plugin:") ||
+    target === "safety-monitor"
+  ) {
+    return "global";
+  }
+  if (workspaceDir && target && path.isAbsolute(target)) {
+    const wsKey = normalizePathKey(workspaceDir);
+    const tKey = normalizePathKey(target);
+    if (tKey === wsKey || tKey.startsWith(wsKey + path.sep)) {
+      return "workspace";
+    }
+  }
+  return workspaceOnly ? "workspace" : "global";
+}
+
+function annotateFindingsScope(sortedFindings, workspaceDir, { workspaceOnly = false } = {}) {
+  let workspaceCount = 0;
+  let globalCount = 0;
+  const tagged = sortedFindings.map((f) => {
+    const scopeGroup = classifyFindingScopeGroup(f, workspaceDir, { workspaceOnly });
+    if (scopeGroup === "workspace") workspaceCount += 1;
+    else globalCount += 1;
+    return { ...f, scopeGroup };
+  });
+  return {
+    findings: tagged,
+    findingsByScope: {
+      workspace: workspaceCount,
+      global: globalCount
+    }
+  };
+}
+
+export function auditSkillsOnly(options = {}) {
+  const workspace = path.resolve(options.workspace || process.cwd());
+  const configDir = path.resolve(options.configDir || path.join(getHomeDir(), ".gemini", "config"));
+  const workspaceOnly = Boolean(options.workspaceOnly);
+  const findings = [];
+  const { activePlugins } = discoverPlugins(configDir, workspace, { workspaceOnly });
+  const skillAudit = scanAndAuditSkills(configDir, workspace, activePlugins, findings, new Set(), { workspaceOnly });
+
+  const sortedRaw = sortFindings(findings);
+  const { findings: sortedFindings, findingsByScope } = annotateFindingsScope(sortedRaw, workspace, { workspaceOnly });
+  const { score, grade, scoreBreakdown } = computeHealthScore(sortedFindings);
+
+  return stableSortObject({
+    schemaVersion: "1.2",
+    mode: "skills-only",
+    options: {
+      workspace,
+      configDir,
+      skillsOnly: true,
+      ...(workspaceOnly ? { workspaceOnly: true } : {})
+    },
+    score,
+    grade,
+    scoreBreakdown,
+    findingsByScope,
+    thresholds: {
+      singleSkillFrontmatterWarnTokens: SINGLE_SKILL_FRONTMATTER_WARN_TOKENS,
+      singleSkillBodyWarnTokens: SINGLE_SKILL_BODY_WARN_TOKENS,
+      totalSkillsFrontmatterWarnTokens: TOTAL_SKILLS_FRONTMATTER_WARN_TOKENS
+    },
+    summary: {
+      skillCount: skillAudit.skillCount,
+      progressiveSkillCount: skillAudit.progressiveSkillCount,
+      missingFrontmatterCount: skillAudit.missingFrontmatterCount,
+      legacySkillCount: skillAudit.legacySkillCount,
+      totalFrontmatterBytes: skillAudit.skillFrontmatterBytes,
+      totalFrontmatterTokens: skillAudit.skillFrontmatterTokens,
+      totalBodyBytes: skillAudit.skillBodyBytes,
+      totalBodyTokens: skillAudit.skillBodyTokens,
+      totalAuxFileCount: skillAudit.skillAuxFileCount,
+      totalAuxBytes: skillAudit.skillAuxBytes,
+      totalAuxTokens: skillAudit.skillAuxTokens
+    },
+    skills: skillAudit.skillItems,
+    findings: sortedFindings
+  });
+}
+
+export function formatSkillsAuditMarkdown(report) {
+  const sb = report.scoreBreakdown;
+  const s = report.summary;
+  const t = report.thresholds;
+  const scopeNote = report.findingsByScope
+    ? ` (workspace: ${report.findingsByScope.workspace}, global: ${report.findingsByScope.global})`
+    : "";
+  const lines = [
+    "# Skills Turn-0 Tax & Progressive Disclosure Report",
+    "",
+    `- **Skills Health Score**: **${report.score}/100 (Grade ${report.grade})**`,
+    `- **Findings**: ${sb.criticalCount} critical, ${sb.warnCount} warn, ${sb.infoCount} info${scopeNote}`,
+    `- **Turn-0 Resident Frontmatter**: **~${s.totalFrontmatterTokens.toLocaleString("en-US")} tokens** across **${s.skillCount} skill(s)** (budget <= ${t.totalSkillsFrontmatterWarnTokens.toLocaleString("en-US")} tok; single skill <= ${t.singleSkillFrontmatterWarnTokens} tok)`,
+    `- **On-Demand Payload (0 Turn-0 tax)**: body ~${s.totalBodyTokens.toLocaleString("en-US")} tok · progressive aux **${s.totalAuxFileCount} file(s)** (${formatBytesCompact(s.totalAuxBytes)}, ~${s.totalAuxTokens.toLocaleString("en-US")} tok, excluded from Turn 0)`,
+    `- **Progressive Disclosure Adoption**: ${s.progressiveSkillCount}/${s.skillCount} skill(s) using \`references/\`, \`examples/\`, \`scripts/\`, or \`resources/\``,
+    `- **Scope**: workspace=\`${toPosixDisplay(report.options.workspace)}\` · configDir=\`${toPosixDisplay(report.options.configDir)}\``,
+    ""
+  ];
+
+  lines.push("## 1. Installed Skills Inventory", "");
+  if (report.skills.length === 0) {
+    lines.push("_No skills discovered in global config, active plugins, workspace, or legacy skill directories._", "");
+  } else {
+    const MAX_SKILL_ROWS = 50;
+    const shown = report.skills.slice(0, MAX_SKILL_ROWS);
+    const hidden = report.skills.slice(MAX_SKILL_ROWS);
+    lines.push("| Scope | Skill | FM | Frontmatter Tok | Body Tok | Aux Dirs | Aux Payload (On-Demand) |");
+    lines.push("| :--- | :--- | :---: | ---: | ---: | :--- | :--- |");
+    for (const item of shown) {
+      const fmLabel = item.hasFrontmatter ? "YES" : "MISSING";
+      const auxDirsLabel = item.auxDirs.length > 0 ? `\`${mdCell(item.auxDirs.join(", "))}\`` : "—";
+      const auxPayload =
+        item.auxFileCount > 0
+          ? `${item.auxFileCount} file(s) (${formatBytesCompact(item.auxBytes)}, ~${item.auxTokens} tok)`
+          : "—";
+      const scopeLabel = item.legacyPath && !item.scope.endsWith("-legacy") ? `${item.scope} [legacy]` : item.scope;
+      lines.push(
+        `| \`${mdCell(scopeLabel)}\` | \`${mdCell(item.name)}\` | ${fmLabel} | ${item.tokens} | ${item.bodyTokens} | ${auxDirsLabel} | ${auxPayload} |`
+      );
+    }
+    if (hidden.length > 0) {
+      const restFm = hidden.reduce((acc, i) => acc + i.tokens, 0);
+      const restBody = hidden.reduce((acc, i) => acc + i.bodyTokens, 0);
+      const restAuxFiles = hidden.reduce((acc, i) => acc + i.auxFileCount, 0);
+      const restAuxBytes = hidden.reduce((acc, i) => acc + i.auxBytes, 0);
+      const restAuxTok = hidden.reduce((acc, i) => acc + i.auxTokens, 0);
+      lines.push(
+        `| _..._ | _+${hidden.length} more (see \`--json\`)_ | — | ${restFm} | ${restBody} | — | ${restAuxFiles} file(s) (${formatBytesCompact(restAuxBytes)}, ~${restAuxTok} tok) |`
+      );
+    }
+    lines.push(
+      `| **TOTAL** | **${s.skillCount} skill(s)** | — | **${s.totalFrontmatterTokens}** | **${s.totalBodyTokens}** | **${s.progressiveSkillCount} progressive** | **${s.totalAuxFileCount} file(s) (${formatBytesCompact(s.totalAuxBytes)}, ~${s.totalAuxTokens} tok)** |`
+    );
+    lines.push("");
+  }
+
+  lines.push("## 2. Findings & Actionable Fixes", "");
+  if (report.findings.length === 0) {
+    lines.push("All Skills Turn-0 prefix & progressive-disclosure checks passed with zero findings.");
+  } else {
+    for (const f of report.findings) {
+      const tag = f.severity.toUpperCase();
+      lines.push(`- **[${tag}]** \`${f.code}\` (\`${mdCell(f.target)}\`): ${f.message}`);
+      lines.push(`  - **Fix**: ${f.recommendation}`);
+    }
+  }
+
+  return lines.join("\n");
+}
+
+export function auditSafetyMonitorOnly(options = {}) {
+  return auditSafetyMonitor({
+    ...(Array.isArray(options.safetyLogPaths) && options.safetyLogPaths.length > 0
+      ? { logPaths: options.safetyLogPaths }
+      : {}),
+    ...(options.windowHours !== undefined ? { windowHours: options.windowHours } : {}),
+    ...(options.persistState !== undefined ? { persistState: options.persistState } : {}),
+    ...(options.statePath ? { statePath: options.statePath } : {}),
+    ...(options.disableDefaultDiscovery !== undefined
+      ? { disableDefaultDiscovery: options.disableDefaultDiscovery }
+      : {}),
+    ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {})
+  });
+}
+
+export { formatSafetyAuditMarkdown };
+
+export function auditCustomAgentsOnly(options = {}) {
+  const workspace = path.resolve(options.workspace || process.cwd());
+  const configDir = path.resolve(options.configDir || path.join(getHomeDir(), ".gemini", "config"));
+  const workspaceOnly = Boolean(options.workspaceOnly);
+  const findings = [];
+  const { activePlugins } = discoverPlugins(configDir, workspace, { workspaceOnly });
+  const customAgents = auditCustomAgents(configDir, workspace, activePlugins, findings, { workspaceOnly });
+  const sortedRaw = sortFindings(findings);
+  const { findings: sortedFindings, findingsByScope } = annotateFindingsScope(sortedRaw, workspace, { workspaceOnly });
+  return stableSortObject({
+    workspace,
+    configDir,
+    workspaceOnly,
+    customAgents,
+    findingsByScope,
+    findings: sortedFindings
+  });
+}
+
 export async function auditEnvironmentCache(options = {}) {
   const workspace = path.resolve(options.workspace || process.cwd());
   const configDir = path.resolve(options.configDir || path.join(getHomeDir(), ".gemini", "config"));
   const live = options.live !== undefined ? Boolean(options.live) : true;
+  const trustWorkspaceMcp = Boolean(options.trustWorkspaceMcp);
+  const workspaceOnly = Boolean(options.workspaceOnly);
   const rawTimeout = options.timeoutMs ?? options.timeout ?? DEFAULT_TIMEOUT_MS;
   const timeoutMs = Number.isFinite(Number(rawTimeout)) && Number(rawTimeout) > 0 ? Math.round(Number(rawTimeout)) : DEFAULT_TIMEOUT_MS;
+  const includeSafety = Boolean(options.includeSafety);
 
   const findings = [];
-  const { activePlugins, disabledPlugins } = discoverPlugins(configDir, workspace);
+  const { activePlugins, disabledPlugins } = discoverPlugins(configDir, workspace, { workspaceOnly });
 
-  const prefix = auditTurn0Prefix(configDir, workspace, activePlugins, findings);
-  const mcp = await auditMcpServers(configDir, workspace, activePlugins, { live, timeoutMs }, findings);
-  const hooks = auditHooksAndPlugins(configDir, workspace, activePlugins, disabledPlugins, findings);
+  const prefix = auditTurn0Prefix(configDir, workspace, activePlugins, findings, { workspaceOnly });
+  const mcp = await auditMcpServers(
+    configDir,
+    workspace,
+    activePlugins,
+    { live, timeoutMs, workspaceOnly, trustWorkspaceMcp },
+    findings
+  );
+  const hooks = auditHooksAndPlugins(configDir, workspace, activePlugins, disabledPlugins, findings, { workspaceOnly });
+  const customAgents = auditCustomAgents(configDir, workspace, activePlugins, findings, { workspaceOnly });
+  let safety = null;
+  if (includeSafety) {
+    safety = auditSafetyMonitorOnly(options);
+    if (safety.status === "429_avalanche") {
+      findings.push({
+        severity: "critical",
+        category: "safety",
+        code: "safety_429_avalanche",
+        target: "safety-monitor",
+        message: safety.summaryEn,
+        recommendation:
+          "Pause concurrent CLI/multi-window bursts, generate a Handoff Brief to start a fresh window, and wait for the 5h sir_flash_lite quota window reset."
+      });
+    } else if (safety.status === "heavy_burst_or_sticky" || safety.status === "approaching_quota") {
+      findings.push({
+        severity: safety.severity === "critical" ? "critical" : "warn",
+        category: "safety",
+        code: safety.status === "approaching_quota" ? "safety_approaching_quota" : "safety_heavy_burst_or_sticky",
+        target: "safety-monitor",
+        message: safety.summaryEn,
+        recommendation:
+          safety.actions?.[0]?.labelEn ||
+          "Start a fresh conversation window via Handoff Brief and keep outside-workspace reads on native read_file."
+      });
+    }
+  }
 
-  const sortedFindings = sortFindings(findings);
+  const sortedRaw = sortFindings(findings);
+  const { findings: sortedFindings, findingsByScope } = annotateFindingsScope(sortedRaw, workspace, { workspaceOnly });
   const { score, grade, scoreBreakdown } = computeHealthScore(sortedFindings);
 
   const totals = {
     rulesAndSkillsTokens: prefix.totalTokens,
     mcpSchemaTokens: mcp.totalSchemaTokens,
-    estimatedTurn0Tokens: prefix.totalTokens + mcp.totalSchemaTokens
+    eagerMcpSchemaTokens: mcp.totalEagerSchemaTokens,
+    lazyMcpCatalogTokens: mcp.totalLazyCatalogTokens,
+    estimatedTurn0Tokens: prefix.totalTokens + mcp.totalEagerSchemaTokens
   };
 
   return stableSortObject({
@@ -2564,28 +4234,45 @@ export async function auditEnvironmentCache(options = {}) {
       workspace,
       configDir,
       live,
-      timeoutMs
+      timeoutMs,
+      ...(trustWorkspaceMcp ? { trustWorkspaceMcp: true } : {}),
+      ...(workspaceOnly ? { workspaceOnly: true } : {}),
+      ...(includeSafety ? { includeSafety: true } : {})
     },
     score,
     grade,
     scoreBreakdown,
+    findingsByScope,
     totals,
     prefix,
     mcp,
     hooks,
+    customAgents,
+    ...(includeSafety ? { safety } : {}),
     findings: sortedFindings
   });
 }
 
 export function formatCacheAuditMarkdown(report) {
   const sb = report.scoreBreakdown;
+  const eagerMcpTok = Number.isFinite(report.totals.eagerMcpSchemaTokens)
+    ? report.totals.eagerMcpSchemaTokens
+    : report.totals.mcpSchemaTokens;
+  const lazyMcpTok = Number.isFinite(report.totals.lazyMcpCatalogTokens)
+    ? report.totals.lazyMcpCatalogTokens
+    : 0;
+  const lazyNote = lazyMcpTok > 0 ? `; lazy MCP catalog: ${lazyMcpTok.toLocaleString("en-US")} tok` : "";
+  const scopeCountNote = report.findingsByScope
+    ? ` (workspace: ${report.findingsByScope.workspace}, global: ${report.findingsByScope.global})`
+    : "";
+  const workspaceOnlyNote = report.options?.workspaceOnly ? " · scopeFilter=workspace-only" : "";
   const lines = [
     "# Prompt Cache Environment Audit",
     "",
     `- **Health Score**: **${report.score}/100 (Grade ${report.grade})**`,
-    `- **Findings**: ${sb.criticalCount} critical, ${sb.warnCount} warn, ${sb.infoCount} info`,
-    `- **Estimated Turn-0 Prefix**: **~${report.totals.estimatedTurn0Tokens.toLocaleString("en-US")} tokens** (rules & skills frontmatter: ${report.totals.rulesAndSkillsTokens.toLocaleString("en-US")} tok + MCP schemas: ${report.totals.mcpSchemaTokens.toLocaleString("en-US")} tok)`,
-    `- **Scope**: workspace=\`${toPosixDisplay(report.options.workspace)}\` · configDir=\`${toPosixDisplay(report.options.configDir)}\` · liveMCP=${report.options.live ? "on" : "off"}`,
+    `- **Findings**: ${sb.criticalCount} critical, ${sb.warnCount} warn, ${sb.infoCount} info${scopeCountNote}`,
+    `- **Estimated Turn-0 Prefix**: **~${report.totals.estimatedTurn0Tokens.toLocaleString("en-US")} tokens** (rules & skills frontmatter: ${report.totals.rulesAndSkillsTokens.toLocaleString("en-US")} tok + eager MCP schemas: ${eagerMcpTok.toLocaleString("en-US")} tok${lazyNote})`,
+    `- **Scope**: workspace=\`${toPosixDisplay(report.options.workspace)}\` · configDir=\`${toPosixDisplay(report.options.configDir)}\` · liveMCP=${report.options.live ? "on" : "off"}${workspaceOnlyNote}`,
     ""
   ];
 
@@ -2663,6 +4350,23 @@ export function formatCacheAuditMarkdown(report) {
     lines.push("");
   }
 
+  if (report.customAgents) {
+    const ca = report.customAgents;
+    lines.push(
+      `- **Custom Agents (Issue #1890 · ~4x quota risk)**: ${ca.activeCount} active, ${ca.deprecatedCount} deprecated placeholder(s)`
+    );
+    if (Array.isArray(ca.items) && ca.items.length > 0) {
+      lines.push("");
+      lines.push("| Scope | Agent | Status | Target |");
+      lines.push("| :--- | :--- | :--- | :--- |");
+      for (const a of ca.items) {
+        const statusDisp = a.deprecated ? "DEPRECATED placeholder (info)" : "active (~4x quota warn)";
+        lines.push(`| \`${mdCell(a.scope)}\` | \`${mdCell(a.name)}\` | ${statusDisp} | \`${mdCell(a.target)}\` |`);
+      }
+    }
+    lines.push("");
+  }
+
   // Section 4: Findings & Actionable Fixes
   lines.push("## 4. Findings & Actionable Fixes", "");
   if (report.findings.length === 0) {
@@ -2675,6 +4379,11 @@ export function formatCacheAuditMarkdown(report) {
     }
   }
 
+  if (report.safety) {
+    lines.push("", "## 5. Background Safety Monitor Audit (Issue #1886)", "");
+    lines.push(formatSafetyAuditMarkdown(report.safety));
+  }
+
   return lines.join("\n");
 }
 
@@ -2684,7 +4393,15 @@ export function parseCliArgs(argv) {
     workspace: process.cwd(),
     configDir: path.join(getHomeDir(), ".gemini", "config"),
     live: true,
+    trustWorkspaceMcp: false,
+    workspaceOnly: false,
     timeoutMs: DEFAULT_TIMEOUT_MS,
+    skillsOnly: false,
+    safetyAudit: false,
+    includeSafety: false,
+    safetyLogPaths: [],
+    windowHours: undefined,
+    persistState: true,
     json: false,
     help: false
   };
@@ -2695,17 +4412,40 @@ export function parseCliArgs(argv) {
       opts.help = true;
     } else if (a === "--json") {
       opts.json = true;
+    } else if (a === "--workspace-only") {
+      opts.workspaceOnly = true;
+    } else if (a === "--skills-only") {
+      opts.skillsOnly = true;
+    } else if (a === "--safety-audit") {
+      opts.safetyAudit = true;
+    } else if (a === "--with-safety") {
+      opts.includeSafety = true;
+    } else if (a === "--no-state") {
+      opts.persistState = false;
+    } else if (a === "--safety-log-path" || a.startsWith("--safety-log-path=")) {
+      const next = a.includes("=") ? a.slice("--safety-log-path=".length) : args[++i];
+      if (!next || (!a.includes("=") && next.startsWith("-"))) throw new Error("Missing path after --safety-log-path");
+      opts.safetyLogPaths.push(path.resolve(next));
+    } else if (a === "--window-hours" || a.startsWith("--window-hours=")) {
+      const next = a.includes("=") ? a.slice("--window-hours=".length) : args[++i];
+      const parsed = Number(next);
+      if (!next || !Number.isFinite(parsed) || parsed < 1 || parsed > 24) {
+        throw new Error(`Invalid --window-hours value '${next}'. Expected integer 1..24.`);
+      }
+      opts.windowHours = Math.round(parsed);
     } else if (a === "--live") {
       opts.live = true;
     } else if (a === "--no-live") {
       opts.live = false;
+    } else if (a === "--trust-workspace-mcp") {
+      opts.trustWorkspaceMcp = true;
     } else if (a === "--workspace" || a.startsWith("--workspace=")) {
       const next = a.includes("=") ? a.slice("--workspace=".length) : args[++i];
-      if (!next) throw new Error("Missing path after --workspace");
+      if (!next || (!a.includes("=") && next.startsWith("-"))) throw new Error("Missing path after --workspace");
       opts.workspace = path.resolve(next);
     } else if (a === "--config-dir" || a.startsWith("--config-dir=")) {
       const next = a.includes("=") ? a.slice("--config-dir=".length) : args[++i];
-      if (!next) throw new Error("Missing path after --config-dir");
+      if (!next || (!a.includes("=") && next.startsWith("-"))) throw new Error("Missing path after --config-dir");
       opts.configDir = path.resolve(next);
     } else if (a === "--timeout" || a.startsWith("--timeout=")) {
       const next = a.includes("=") ? a.slice("--timeout=".length) : args[++i];
@@ -2729,13 +4469,21 @@ Usage:
   node scripts/cache-audit.mjs [options]
 
 Options:
-  --workspace <dir>    Workspace root to audit (default: current working directory)
-  --config-dir <dir>   Antigravity config root (default: ~/.gemini/config)
-  --live               Probe configured stdio MCP servers live twice (default)
-  --no-live            Skip live MCP server probing
-  --timeout <ms>       Per-server MCP probe timeout in ms (default: ${DEFAULT_TIMEOUT_MS})
-  --json               Output machine-readable JSON report
-  -h, --help           Show this help
+  --workspace <dir>         Workspace root to audit (default: current working directory)
+  --config-dir <dir>        Antigravity config root (default: ~/.gemini/config)
+  --workspace-only          Audit workspace-scoped rules, skills, plugins, MCP & hooks only (skip global config)
+  --skills-only             Offline fast view: audit Skills Turn-0 tax & progressive disclosure only
+  --safety-audit            Offline Safety Monitor quota-burn audit (Issue #1886 Desktop & CLI logs)
+  --with-safety             Include Safety Monitor audit section in the full cache audit report
+  --safety-log-path <path>  Override Safety Monitor log file/directory (repeatable)
+  --window-hours <1..24>    Rolling Safety Monitor window in hours (default: 5)
+  --no-state                Stateless Safety Monitor scan (do not read/write persisted rolling state)
+  --live                    Probe configured stdio MCP servers live twice (default)
+  --no-live                 Skip live MCP server probing
+  --trust-workspace-mcp     Opt in to live stdio probing of workspace-scoped MCP servers (skipped by default)
+  --timeout <ms>            Per-server MCP probe timeout in ms (default: ${DEFAULT_TIMEOUT_MS})
+  --json                    Output machine-readable JSON report
+  -h, --help                Show this help
 `);
 }
 
@@ -2745,7 +4493,42 @@ async function main() {
     printHelp();
     return;
   }
+  if (opts.safetyAudit) {
+    const report = auditSafetyMonitorOnly(opts);
+    if (opts.json) {
+      process.stdout.write(JSON.stringify(report, null, 2) + "\n");
+    } else {
+      process.stdout.write(formatSafetyAuditMarkdown(report) + "\n");
+    }
+    return;
+  }
+  if (opts.skillsOnly) {
+    const report = auditSkillsOnly(opts);
+    if (opts.json) {
+      process.stdout.write(JSON.stringify(report, null, 2) + "\n");
+    } else {
+      process.stdout.write(formatSkillsAuditMarkdown(report) + "\n");
+    }
+    return;
+  }
   const report = await auditEnvironmentCache(opts);
+  if (report?.scoreBreakdown?.criticalCount === 0) {
+    const hasCustomDbEnv = Boolean(process.env.AGY_DART_DB_PATH && process.env.AGY_DART_DB_PATH.trim());
+    const defaultCfgDir = path.resolve(path.join(getHomeDir(), ".gemini", "config"));
+    if (hasCustomDbEnv || (!process.env.NODE_TEST_CONTEXT && path.resolve(opts.configDir) === defaultCfgDir)) {
+      try {
+        const { suppressSqliteExperimentalWarning } = await import("../hooks/compile-cache.mjs");
+        suppressSqliteExperimentalWarning();
+        const { ContextModeStore } = await import("../context/lib/store.js");
+        const store = new ContextModeStore({ hookMode: true });
+        try {
+          store.recordCacheAuditPassed();
+        } finally {
+          store.close();
+        }
+      } catch {}
+    }
+  }
   if (opts.json) {
     process.stdout.write(JSON.stringify(report, null, 2) + "\n");
   } else {
@@ -2753,12 +4536,17 @@ async function main() {
   }
 }
 
-const __normPath = (p) => { try { return (fs.realpathSync.native || fs.realpathSync)(p); } catch { return path.resolve(p); } };
+const __selfPath = path.resolve(fileURLToPath(import.meta.url));
+const _canonicalAuditExecPath = (p) => {
+  const resolved = path.resolve(p);
+  let real = resolved;
+  try {
+    real = fs.realpathSync.native(resolved);
+  } catch {}
+  return process.platform === "win32" ? real.toLowerCase() : real;
+};
 const isDirectRun = Boolean(
-  process.argv[1] &&
-    (process.platform === "win32"
-      ? __normPath(process.argv[1]).toLowerCase() === __normPath(fileURLToPath(import.meta.url)).toLowerCase()
-      : __normPath(process.argv[1]) === __normPath(fileURLToPath(import.meta.url)))
+  process.argv[1] && _canonicalAuditExecPath(process.argv[1]) === _canonicalAuditExecPath(__selfPath)
 );
 
 if (isDirectRun) {

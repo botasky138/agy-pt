@@ -3,11 +3,203 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { getEffectiveConfig } from "./config.js";
+import { redactSecrets } from "./security.js";
 
 export const OUTPUT_CAP = 16384; // 16 KB default preview cap
-export const DEFAULT_TIMEOUT_MS = 120000; // 120s default sandbox timeout
+export const DEFAULT_TIMEOUT_MS = 120000; // 120s default exec timeout
 export const MIN_TIMEOUT_MS = 1000;
-export const MAX_TIMEOUT_MS = 300000; // 300s max sandbox timeout
+export const MAX_TIMEOUT_MS = 300000; // 300s max exec timeout
+
+function sanitizeWindowsSystemRoot(rawRoot) {
+  if (typeof rawRoot !== "string") return "";
+  const trimmed = rawRoot.trim().replace(/[\\/]+$/, "");
+  if (!trimmed || trimmed.length > 260) return "";
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) return "";
+  if (trimmed.startsWith("\\\\") || trimmed.includes("..")) return "";
+  if (!/^[A-Za-z]:\\/.test(trimmed)) return "";
+  return trimmed;
+}
+
+function resolveWindowsSystemBinary(relPath, fallbackName, env = process.env) {
+  if (process.platform !== "win32") return fallbackName;
+  const roots = [];
+  const pushRoot = (r) => {
+    const clean = sanitizeWindowsSystemRoot(r);
+    if (clean && !roots.some((x) => x.toLowerCase() === clean.toLowerCase())) {
+      roots.push(clean);
+    }
+  };
+  pushRoot(env?.SystemRoot);
+  pushRoot(env?.SYSTEMROOT);
+  pushRoot(env?.WINDIR);
+  pushRoot(env?.windir);
+  pushRoot(process.env.SystemRoot);
+  pushRoot(process.env.WINDIR);
+  pushRoot("C:\\Windows");
+
+  for (const root of roots) {
+    const candidate = path.win32.join(root, relPath);
+    try {
+      if (fs.existsSync(candidate)) return candidate;
+    } catch {}
+  }
+  return path.win32.join(roots[0] || "C:\\Windows", relPath);
+}
+
+const SAFE_CHILD_ENV_ALLOWLIST = new Set([
+  // Core OS & filesystem environment (Windows + POSIX)
+  "PATH",
+  "PATHEXT",
+  "COMSPEC",
+  "SYSTEMROOT",
+  "SYSTEMDRIVE",
+  "WINDIR",
+  "OS",
+  "TEMP",
+  "TMP",
+  "TMPDIR",
+  "HOME",
+  "USERPROFILE",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "PROGRAMDATA",
+  "PROGRAMFILES",
+  "PROGRAMFILES(X86)",
+  "PROGRAMW6432",
+  "COMMONPROGRAMFILES",
+  "COMMONPROGRAMFILES(X86)",
+  "PUBLIC",
+  "NUMBER_OF_PROCESSORS",
+  "PROCESSOR_ARCHITECTURE",
+  "PROCESSOR_IDENTIFIER",
+  "COMPUTERNAME",
+  "USERNAME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "PWD",
+  "LANG",
+  "LANGUAGE",
+  "TZ",
+  "TERM",
+  "COLORTERM",
+  "NO_COLOR",
+  "FORCE_COLOR",
+  "CI",
+  // Language & toolchain runtimes
+  "NODE_ENV",
+  "NODE_PATH",
+  "NODE_OPTIONS",
+  "NODE_EXTRA_CA_CERTS",
+  "NVM_HOME",
+  "NVM_SYMLINK",
+  "NVM_DIR",
+  "FNM_DIR",
+  "VOLTA_HOME",
+  "PNPM_HOME",
+  "BUN_INSTALL",
+  "DENO_DIR",
+  "PYTHONHOME",
+  "PYTHONPATH",
+  "PYTHONIOENCODING",
+  "PYTHONUTF8",
+  "PYENV_ROOT",
+  "VIRTUAL_ENV",
+  "CONDA_PREFIX",
+  "CONDA_DEFAULT_ENV",
+  "GOPATH",
+  "GOROOT",
+  "GOMODCACHE",
+  "CARGO_HOME",
+  "RUSTUP_HOME",
+  "JAVA_HOME",
+  "DOTNET_ROOT",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "ALL_PROXY"
+]);
+
+const PROXY_CREDENTIAL_GUARD_KEYS = new Set(["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]);
+
+/** Detect embedded credentials (e.g. `user:pass@host`) in proxy environment variable values. */
+export function hasEmbeddedProxyCredentials(rawValue) {
+  if (typeof rawValue !== "string") return false;
+  const trimmed = rawValue.trim();
+  if (!trimmed) return false;
+  const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.username || parsed.password) {
+      return true;
+    }
+  } catch {
+    // Fall back to authority inspection for malformed URLs (e.g. unencoded `@` in password)
+  }
+  const withoutScheme = trimmed.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
+  const authority = withoutScheme.split(/[/?#]/, 1)[0];
+  const lastAt = authority.lastIndexOf("@");
+  return lastAt > 0 && authority.slice(0, lastAt).includes(":");
+}
+
+const SENSITIVE_ENV_KEY_RE =
+  /(?:^|_)(?:API_?KEY|TOKEN|SECRET|PASS(?:WORD|WD)?|CREDENTIAL|CREDENTIALS|AUTH|PRIVATE_?KEY|ACCESS_?KEY|SESSION_?ID|COOKIE|SIGNING_?KEY|BEARER|JWT|OAUTH|WEBHOOK)(?:$|_)|^(?:AWS_(?:ACCESS|SECRET|SESSION|SECURITY|WEB_IDENTITY)|ANTHROPIC_|OPENAI_|GEMINI_|GOOGLE_API_|GOOGLE_APPLICATION_CREDENTIALS|AZURE_(?:CLIENT_SECRET|STORAGE_KEY|API_KEY)|GH_TOKEN|GITHUB_TOKEN|GITLAB_TOKEN|NPM_TOKEN|NODE_AUTH_TOKEN|PYPI_TOKEN|DOCKER_PASSWORD|HF_TOKEN|HUGGING_?FACE_HUB_TOKEN|SLACK_TOKEN|DISCORD_TOKEN|STRIPE_|TWILIO_|SENDGRID_|DATABASE_URL|POSTGRES_PASSWORD|MYSQL_PWD|REDIS_PASSWORD|PGPASSWORD|SSH_AUTH_SOCK|AGY_DART_UI_TOKEN|AGY_SIDECAR_TOKEN|ANTIGRAVITY_(?:TOKEN|SECRET|API_KEY|AUTH|COOKIE))/i;
+
+/** Hard credential filter (always takes precedence over built-in and user-configured allowlists). */
+export function isSensitiveEnvKey(name) {
+  if (typeof name !== "string" || !name.trim()) return true;
+  return SENSITIVE_ENV_KEY_RE.test(name.trim());
+}
+
+/**
+ * Construct a minimal child-process environment from OS & language toolchain allowlists plus
+ * optional user-configured `execEnvAllowlist` names. Hard credential filtering always wins.
+ */
+export function buildSafeChildEnv(baseEnv = process.env, { allowlist = null, extraEnv = null } = {}) {
+  const effectiveAllowlist = Array.isArray(allowlist)
+    ? allowlist
+    : getEffectiveConfig().execEnvAllowlist || [];
+  const extraAllowedUpper = new Set();
+  const extraAllowedExact = new Set();
+  for (const name of effectiveAllowlist) {
+    if (typeof name !== "string") continue;
+    const clean = name.trim();
+    if (!clean) continue;
+    extraAllowedExact.add(clean);
+    extraAllowedUpper.add(clean.toUpperCase());
+  }
+
+  const out = {};
+  const isWin = process.platform === "win32";
+  if (baseEnv && typeof baseEnv === "object") {
+    for (const [k, v] of Object.entries(baseEnv)) {
+      if (v === undefined || v === null) continue;
+      if (isSensitiveEnvKey(k)) continue;
+      const upper = k.toUpperCase();
+      const strVal = String(v);
+      let allowedByDefault = SAFE_CHILD_ENV_ALLOWLIST.has(upper) || upper.startsWith("LC_");
+      if (allowedByDefault && PROXY_CREDENTIAL_GUARD_KEYS.has(upper) && hasEmbeddedProxyCredentials(strVal)) {
+        allowedByDefault = false;
+      }
+      const allowedByConfig = isWin ? extraAllowedUpper.has(upper) : extraAllowedExact.has(k);
+      if (allowedByDefault || allowedByConfig) {
+        out[k] = strVal;
+      }
+    }
+  }
+  if (extraEnv && typeof extraEnv === "object") {
+    for (const [k, v] of Object.entries(extraEnv)) {
+      if (v === undefined || v === null) continue;
+      out[k] = String(v);
+    }
+  }
+  return out;
+}
 
 /** Clamp execution timeout safely into [1s, 300s] */
 export function resolveExecTimeoutMs(timeoutMs, fallbackMs = DEFAULT_TIMEOUT_MS) {
@@ -239,6 +431,41 @@ export function isLikelyEsmCode(src) {
   return false;
 }
 
+// Keep the original prefix for programmatic callers and a bounded rolling tail
+// for diagnostic previews when a process outgrows its capture limit.
+function captureStream(stream, maxBytes) {
+  const chunks = [];
+  const tailLimit = Math.min(32768, Math.ceil(maxBytes / 2));
+  let total = 0;
+  let tail;
+  let cursor = 0;
+  stream.on("data", chunk => {
+    const remaining = maxBytes - total;
+    if (remaining > 0) chunks.push(chunk.subarray(0, remaining));
+    total += chunk.length;
+    if (total <= maxBytes - tailLimit) return;
+    tail ??= Buffer.alloc(tailLimit);
+    const part = chunk.subarray(Math.max(0, chunk.length - tailLimit));
+    const first = Math.min(part.length, tailLimit - cursor);
+    part.copy(tail, cursor, 0, first);
+    part.copy(tail, 0, first);
+    cursor = (cursor + part.length) % tailLimit;
+  });
+  return () => {
+    const truncated = total > maxBytes;
+    const raw = Buffer.concat(chunks);
+    const prefix = truncated ? trimIncompleteUtf8Tail(raw) : raw;
+    let suffix = "";
+    if (truncated) {
+      const end = Buffer.concat([tail.subarray(cursor), tail.subarray(0, cursor)]);
+      let start = 0;
+      while (start < end.length && (end[start] & 0xc0) === 0x80) start++;
+      suffix = end.subarray(start).toString("utf8");
+    }
+    return { text: prefix.toString("utf8"), captured: prefix.length, total, truncated, suffix };
+  };
+}
+
 /** Run a process and capture stdout / stderr with time and byte bounding */
 export function runProcess({
   cmd,
@@ -246,19 +473,15 @@ export function runProcess({
   cwd,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   maxBytes = 10 * 1024 * 1024,
-  env = process.env,
+  env = undefined,
   stdinData = null,
   windowsVerbatimArguments = false
 }) {
   return new Promise((resolve) => {
-    const stdoutBuffer = [];
-    const stderrBuffer = [];
-    let stdoutBytes = 0;
-    let stderrBytes = 0;
-    let stdoutStoredBytes = 0;
-    let stderrStoredBytes = 0;
-    let stdoutTruncated = false;
-    let stderrTruncated = false;
+    const effMaxBytes =
+      Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0
+        ? Math.max(1, Math.floor(Number(maxBytes)))
+        : 10 * 1024 * 1024;
     let timedOut = false;
     let finished = false;
     let childExited = false;
@@ -266,9 +489,13 @@ export function runProcess({
 
     let forceCloseTimer = null;
 
+    // Respect explicit `env` verbatim (including empty `{}`); default to sanitized allowlisted env.
+    const spawnEnv =
+      env !== undefined && env !== null ? { ...env } : buildSafeChildEnv(process.env);
+
     const child = spawn(cmd, args, {
       cwd: cwd || process.cwd(),
-      env: { ...process.env, ...env },
+      env: spawnEnv,
       detached: process.platform !== "win32",
       windowsHide: true,
       windowsVerbatimArguments: Boolean(windowsVerbatimArguments),
@@ -278,6 +505,8 @@ export function runProcess({
     child.stdin?.on("error", () => {});
     child.stdout?.on("error", () => {});
     child.stderr?.on("error", () => {});
+    const readStdout = captureStream(child.stdout, effMaxBytes);
+    const readStderr = captureStream(child.stderr, effMaxBytes);
 
     const onFinish = (exitCode, signal) => {
       if (finished) return;
@@ -288,20 +517,26 @@ export function runProcess({
         forceCloseTimer = null;
       }
 
-      const rawStdout = Buffer.concat(stdoutBuffer);
-      const rawStderr = Buffer.concat(stderrBuffer);
-      const stdout = (stdoutTruncated ? trimIncompleteUtf8Tail(rawStdout) : rawStdout).toString("utf8");
-      const stderr = (stderrTruncated ? trimIncompleteUtf8Tail(rawStderr) : rawStderr).toString("utf8");
-      const rawBytes = stdoutBytes + stderrBytes;
+      const out = readStdout();
+      const err = readStderr();
 
       resolve({
         ok: exitCode === 0 && !timedOut,
         exitCode: timedOut ? 124 : (exitCode ?? (signal ? 1 : 0)),
         signal,
         timedOut,
-        stdout,
-        stderr,
-        rawBytes
+        stdout: out.text,
+        stderr: err.text,
+        stdoutTail: out.suffix,
+        stderrTail: err.suffix,
+        stdoutBytes: out.total,
+        stderrBytes: err.total,
+        rawBytes: out.total + err.total,
+        capturedBytes: out.captured + err.captured,
+        stdoutTruncated: out.truncated,
+        stderrTruncated: err.truncated,
+        truncated: out.truncated || err.truncated,
+        maxBytes: effMaxBytes
       });
     };
 
@@ -367,40 +602,6 @@ export function runProcess({
       }
     }
 
-    child.stdout.on("data", (chunk) => {
-      stdoutBytes += chunk.byteLength;
-      if (stdoutStoredBytes < maxBytes) {
-        const remain = maxBytes - stdoutStoredBytes;
-        if (chunk.byteLength <= remain) {
-          stdoutBuffer.push(chunk);
-          stdoutStoredBytes += chunk.byteLength;
-        } else {
-          stdoutBuffer.push(chunk.subarray(0, remain));
-          stdoutStoredBytes = maxBytes;
-          stdoutTruncated = true;
-        }
-      } else {
-        stdoutTruncated = true;
-      }
-    });
-
-    child.stderr.on("data", (chunk) => {
-      stderrBytes += chunk.byteLength;
-      if (stderrStoredBytes < maxBytes) {
-        const remain = maxBytes - stderrStoredBytes;
-        if (chunk.byteLength <= remain) {
-          stderrBuffer.push(chunk);
-          stderrStoredBytes += chunk.byteLength;
-        } else {
-          stderrBuffer.push(chunk.subarray(0, remain));
-          stderrStoredBytes = maxBytes;
-          stderrTruncated = true;
-        }
-      } else {
-        stderrTruncated = true;
-      }
-    });
-
     child.on("error", (err) => {
       childExited = true;
       if (finished) return;
@@ -416,8 +617,15 @@ export function runProcess({
         signal: null,
         timedOut: false,
         stdout: "",
-        stderr: String(err && err.message ? err.message : err),
-        rawBytes: 0
+        stderr: redactSecrets(String(err && err.message ? err.message : err)).text,
+        stdoutBytes: 0,
+        stderrBytes: 0,
+        rawBytes: 0,
+        capturedBytes: 0,
+        stdoutTruncated: false,
+        stderrTruncated: false,
+        truncated: false,
+        maxBytes: effMaxBytes
       });
     });
 
@@ -428,63 +636,210 @@ export function runProcess({
   });
 }
 
-/** Execute code in specified runtime (nodejs, python, shell, pwsh, cmd) */
+/** Infer execution runtime from script file extension when language is omitted */
+export function inferLanguageFromFile(filePath) {
+  if (!filePath || typeof filePath !== "string") return "";
+  const ext = path.extname(filePath.trim()).toLowerCase();
+  if (ext === ".py" || ext === ".pyw") return "python";
+  if (ext === ".js" || ext === ".mjs" || ext === ".cjs" || ext === ".ts" || ext === ".mts" || ext === ".cts") {
+    return "javascript";
+  }
+  if (ext === ".ps1") return "powershell";
+  if (ext === ".bat" || ext === ".cmd") return process.platform === "win32" ? "cmd" : "shell";
+  if (ext === ".sh" || ext === ".bash") return "shell";
+  return "";
+}
+
+function hasUtf8OrUtf16Bom(buf) {
+  return (
+    Buffer.isBuffer(buf) &&
+    buf.length >= 2 &&
+    ((buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) ||
+      (buf[0] === 0xff && buf[1] === 0xfe) ||
+      (buf[0] === 0xfe && buf[1] === 0xff))
+  );
+}
+
+function needsUtf8BomStaging(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0 || hasUtf8OrUtf16Bom(buf)) return false;
+  let hasNonAscii = false;
+  for (let i = 0; i < buf.length; i += 1) {
+    if (buf[i] >= 0x80) {
+      hasNonAscii = true;
+      break;
+    }
+  }
+  if (!hasNonAscii) return false;
+  try {
+    new TextDecoder("utf-8", { fatal: true }).decode(buf);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isInsideOsTmpDir(dirPath) {
+  if (!dirPath) return false;
+  const norm = (p) => {
+    let r = path.resolve(p);
+    try {
+      r = fs.realpathSync(r);
+    } catch {}
+    return process.platform === "win32" ? r.toLowerCase() : r;
+  };
+  const cand = norm(dirPath);
+  const tmp = norm(os.tmpdir());
+  const rel = path.relative(tmp, cand);
+  return (
+    rel === "" ||
+    (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !rel.startsWith("../") && !path.isAbsolute(rel))
+  );
+}
+
+function isEphemeralScriptStageDir(dirPath) {
+  if (!dirPath) return false;
+  if (isInsideOsTmpDir(dirPath)) return true;
+  const resolved = path.resolve(dirPath).replace(/\\/g, "/");
+  return /\/brain\/[^/]+\/scratch(?:\/|$)/i.test(resolved);
+}
+
+/** Coerce MCP array, JSON-stringified array, or scalar argument safely into string[] */
+export function normalizeExecArgs(rawArgs) {
+  if (Array.isArray(rawArgs)) {
+    return rawArgs.filter((a) => a !== undefined && a !== null).map((a) => String(a));
+  }
+  if (typeof rawArgs === "string") {
+    const trimmed = rawArgs.trim();
+    if (!trimmed) return [];
+    if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) {
+          return parsed.filter((a) => a !== undefined && a !== null).map((a) => String(a));
+        }
+      } catch {}
+    }
+    return [rawArgs];
+  }
+  if (rawArgs !== undefined && rawArgs !== null) {
+    return [String(rawArgs)];
+  }
+  return [];
+}
+
+function buildNodeFileExecArgs(scriptPath, safeArgs) {
+  const ext = path.extname(scriptPath).toLowerCase();
+  const [maj = 0, min = 0] = String(process.versions.node || "")
+    .split(".")
+    .map((n) => Number.parseInt(n, 10) || 0);
+  const flags = [];
+  if (ext === ".ts" || ext === ".mts" || ext === ".cts") {
+    if ((maj === 22 && min >= 6 && min < 18) || (maj === 23 && min < 6)) {
+      flags.push("--experimental-strip-types");
+    }
+  } else if (ext === ".js" && maj === 22 && min < 12) {
+    flags.push("--experimental-detect-module");
+  }
+  return [...flags, scriptPath, ...safeArgs];
+}
+
+/** Execute code in specified runtime (nodejs, python, shell, pwsh, cmd) as current OS user with allowlisted env */
 export async function executeCode({
-  language = "shell",
+  language = undefined,
   code = "",
   file = "",
   args = [],
   cwd,
   timeoutMs = DEFAULT_TIMEOUT_MS,
-  env = {}
+  maxBytes = 10 * 1024 * 1024,
+  env = undefined
 }) {
-  const normLang = String(language || "shell").toLowerCase().trim();
+  const effMaxBytes =
+    Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0
+      ? Math.max(1, Math.floor(Number(maxBytes)))
+      : 10 * 1024 * 1024;
+  const rawLang = typeof language === "string" ? language.trim() : "";
+  const trimmedFile = typeof file === "string" ? file.trim() : "";
+  const safeCode = typeof code === "string" ? code : "";
+  const effectiveCode = trimmedFile && !safeCode.trim() ? "" : safeCode;
+  const inferredLang = !rawLang && trimmedFile ? inferLanguageFromFile(trimmedFile) : "";
+  const normLang = (rawLang || inferredLang || "shell").toLowerCase();
   const workdir = cwd || process.cwd();
-  const safeArgs = Array.isArray(args) ? args.map((a) => String(a)) : [];
+  const safeArgs = normalizeExecArgs(args);
+  const childEnv = env !== undefined && env !== null ? { ...env } : buildSafeChildEnv(process.env);
 
   // 1. Node.js
   if (normLang === "nodejs" || normLang === "node" || normLang === "javascript" || normLang === "js") {
-    if (file) {
-      const scriptPath = path.isAbsolute(file) ? file : path.resolve(workdir, file);
+    if (trimmedFile) {
+      const scriptPath = path.isAbsolute(trimmedFile) ? trimmedFile : path.resolve(workdir, trimmedFile);
       return runProcess({
         cmd: process.execPath,
-        args: [scriptPath, ...safeArgs],
+        args: buildNodeFileExecArgs(scriptPath, safeArgs),
         cwd: workdir,
         timeoutMs,
-        env
+        maxBytes: effMaxBytes,
+        env: childEnv
       });
     }
-    const nodeFlags = isLikelyEsmCode(code) ? ["--input-type=module", "-e", code, "--", ...safeArgs] : ["-e", code, "--", ...safeArgs];
+    const evalTail = safeArgs.length > 0 ? ["--", "[eval]", ...safeArgs] : [];
+    const nodeFlags = isLikelyEsmCode(effectiveCode)
+      ? ["--input-type=module", "-e", effectiveCode, ...evalTail]
+      : ["-e", effectiveCode, ...evalTail];
     return runProcess({
       cmd: process.execPath,
       args: nodeFlags,
       cwd: workdir,
       timeoutMs,
-      env
+      maxBytes: effMaxBytes,
+      env: childEnv
     });
   }
 
   // 2. Python
   if (normLang === "python" || normLang === "python3" || normLang === "py") {
     const pythonBin = process.platform === "win32" ? "python" : "python3";
-    if (file) {
-      const scriptPath = path.isAbsolute(file) ? file : path.resolve(workdir, file);
+    const pyEnv = {
+      PYTHONIOENCODING: "utf-8",
+      PYTHONUTF8: "1",
+      ...childEnv
+    };
+    if (trimmedFile) {
+      const scriptPath = path.isAbsolute(trimmedFile) ? trimmedFile : path.resolve(workdir, trimmedFile);
       return runProcess({
         cmd: pythonBin,
         args: [scriptPath, ...safeArgs],
         cwd: workdir,
         timeoutMs,
-        env
+        maxBytes: effMaxBytes,
+        env: pyEnv
       });
     }
     return runProcess({
       cmd: pythonBin,
-      args: ["-c", code, ...safeArgs],
+      args: ["-c", effectiveCode, ...safeArgs],
       cwd: workdir,
       timeoutMs,
-      env
+      maxBytes: effMaxBytes,
+      env: pyEnv
     });
   }
+
+  const makeCmdError = (msg) => ({
+    ok: false,
+    exitCode: 1,
+    signal: null,
+    timedOut: false,
+    stdout: "",
+    stderr: redactSecrets(String(msg || "cmd execution failed")).text,
+    stdoutBytes: 0,
+    stderrBytes: 0,
+    rawBytes: 0,
+    capturedBytes: 0,
+    stdoutTruncated: false,
+    stderrTruncated: false,
+    truncated: false,
+    maxBytes: effMaxBytes
+  });
 
   // Helper for safe Windows .bat / .cmd script execution with literal args
   const runCmdBatchFile = (scriptPath) => {
@@ -493,17 +848,9 @@ export async function executeCode({
       /[\r\n\0]/.test(scriptPath) ||
       safeArgs.some((a) => a.includes('"') || /[\r\n\0]/.test(a))
     ) {
-      return {
-        ok: false,
-        exitCode: 1,
-        signal: null,
-        timedOut: false,
-        stdout: "",
-        stderr: "Invalid script file path or argument for cmd execution",
-        rawBytes: 0
-      };
+      return makeCmdError("Invalid script file path or argument for cmd execution");
     }
-    const cmdEnv = { ...env, __AGY_CMD_FILE: scriptPath };
+    const cmdEnv = { ...childEnv, __AGY_CMD_FILE: scriptPath };
     const argRefs = safeArgs.map((arg, idx) => {
       const key = `__AGY_CMD_ARG_${idx}`;
       cmdEnv[key] = arg;
@@ -511,42 +858,102 @@ export async function executeCode({
     });
     const cmdLine = `"${['"%__AGY_CMD_FILE%"', ...argRefs].join(" ")}"`;
     return runProcess({
-      cmd: "cmd.exe",
+      cmd: resolveWindowsSystemBinary("System32\\cmd.exe", "cmd.exe", childEnv),
       args: ["/d", "/s", "/c", cmdLine],
       cwd: workdir,
       timeoutMs,
+      maxBytes: effMaxBytes,
       env: cmdEnv,
       windowsVerbatimArguments: true
     });
   };
 
   // 3. PowerShell
+  const PS_UTF8_PRELUDE =
+    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8;";
+  const hasLeadingPsParamBlock = (txt) => /^\s*(?:<#[\s\S]*?#>|\s|#[^\r\n]*)*param\s*\(/i.test(txt);
+  const withPsUtf8Prelude = (txt) => {
+    if (!txt || !txt.trim() || hasLeadingPsParamBlock(txt)) return txt;
+    return `${PS_UTF8_PRELUDE}\n${txt}`;
+  };
+  const invokePowerShellFileWithUtf8 = (bin, targetScriptPath) => {
+    const psEnv = { ...childEnv, __AGY_PS_FILE: targetScriptPath };
+    const clearTargets = ["Env:__AGY_PS_FILE"];
+    const psArgItems = safeArgs.map((arg, idx) => {
+      const key = `__AGY_PS_ARG_${idx}`;
+      psEnv[key] = arg;
+      clearTargets.push(`Env:${key}`);
+      return `$env:${key}`;
+    });
+    const wrapper =
+      `${PS_UTF8_PRELUDE} $__agyFile = $env:__AGY_PS_FILE; $__agyArgs = @(${psArgItems.join(", ")}); ` +
+      `Remove-Item ${clearTargets.join(", ")} -ErrorAction SilentlyContinue; ` +
+      `$global:LASTEXITCODE = $null; & $__agyFile @__agyArgs; ` +
+      `if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; if (-not $?) { exit 1 }`;
+    return runProcess({
+      cmd: bin,
+      args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", wrapper],
+      cwd: workdir,
+      timeoutMs,
+      maxBytes: effMaxBytes,
+      env: psEnv
+    });
+  };
+  const executePowerShellScriptFile = async (bin, scriptPath) => {
+    let stagedBomPs1 = "";
+    try {
+      let rawBuf = null;
+      try {
+        rawBuf = fs.readFileSync(scriptPath);
+      } catch {}
+      if (rawBuf && needsUtf8BomStaging(rawBuf)) {
+        const scriptDir = path.dirname(scriptPath);
+        const stageFileName = `agy-dart-psfile-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}.ps1`;
+        const bomBuf = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), rawBuf]);
+        const preferredDir = isEphemeralScriptStageDir(scriptDir) ? scriptDir : os.tmpdir();
+        try {
+          const candidate = path.join(preferredDir, stageFileName);
+          fs.writeFileSync(candidate, bomBuf, { mode: 0o600 });
+          stagedBomPs1 = candidate;
+        } catch {
+          if (preferredDir !== os.tmpdir()) {
+            const fallback = path.join(os.tmpdir(), stageFileName);
+            fs.writeFileSync(fallback, bomBuf, { mode: 0o600 });
+            stagedBomPs1 = fallback;
+          }
+        }
+      }
+      return await invokePowerShellFileWithUtf8(bin, stagedBomPs1 || scriptPath);
+    } finally {
+      if (stagedBomPs1) {
+        try {
+          fs.rmSync(stagedBomPs1, { force: true });
+        } catch {}
+      }
+    }
+  };
   const runPowerShellCommand = async (bin, scriptText) => {
     const psScript = scriptText || "";
-    if (safeArgs.length === 0) {
+    const leadingParam = hasLeadingPsParamBlock(psScript);
+    if (safeArgs.length === 0 && !leadingParam) {
       return runProcess({
         cmd: bin,
-        args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", psScript],
+        args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", withPsUtf8Prelude(psScript)],
         cwd: workdir,
         timeoutMs,
-        env
+        maxBytes: effMaxBytes,
+        env: childEnv
       });
     }
-    // Execute via ephemeral .ps1 file so literal safeArgs bind cleanly via -File, exit N & $LASTEXITCODE
-    // propagate accurately on both Windows PowerShell 5.1 and pwsh 7+, and zero __AGY_PS_* env vars leak.
+    // Execute via ephemeral UTF-8-BOM .ps1 + UTF-8 console prelude wrapper so literal safeArgs and
+    // leading param(...) blocks preserve UTF-8 stdout, exit N & $LASTEXITCODE with zero __AGY_PS_* leaks.
     let tmpPs1 = "";
     try {
       tmpPs1 = path.join(os.tmpdir(), `agy-dart-ps-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}.ps1`);
-      fs.writeFileSync(tmpPs1, `\uFEFF${psScript}`, { encoding: "utf8", mode: 0o600 });
-      return await runProcess({
-        cmd: bin,
-        args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", tmpPs1, ...safeArgs],
-        cwd: workdir,
-        timeoutMs,
-        env
-      });
+      fs.writeFileSync(tmpPs1, `\uFEFF${withPsUtf8Prelude(psScript)}`, { encoding: "utf8", mode: 0o600 });
+      return await invokePowerShellFileWithUtf8(bin, tmpPs1);
     } catch {
-      const psEnv = { ...env, __AGY_PS_CODE: psScript };
+      const psEnv = { ...childEnv, __AGY_PS_CODE: psScript };
       const clearStmts = ["Remove-Item Env:__AGY_PS_CODE -ErrorAction SilentlyContinue"];
       const psArgItems = safeArgs.map((arg, idx) => {
         const key = `__AGY_PS_ARG_${idx}`;
@@ -554,12 +961,13 @@ export async function executeCode({
         clearStmts.push(`Remove-Item Env:${key} -ErrorAction SilentlyContinue`);
         return `$env:${key}`;
       });
-      const wrapper = `$__agyCode = $env:__AGY_PS_CODE; $__agyArgs = @(${psArgItems.join(", ")}); ${clearStmts.join("; ")}; $global:LASTEXITCODE = $null; & ([scriptblock]::Create($__agyCode)) @__agyArgs; if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`;
+      const wrapper = `${PS_UTF8_PRELUDE} $__agyCode = $env:__AGY_PS_CODE; $__agyArgs = @(${psArgItems.join(", ")}); ${clearStmts.join("; ")}; $global:LASTEXITCODE = $null; & ([scriptblock]::Create($__agyCode)) @__agyArgs; if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`;
       return runProcess({
         cmd: bin,
         args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", wrapper],
         cwd: workdir,
         timeoutMs,
+        maxBytes: effMaxBytes,
         env: psEnv
       });
     } finally {
@@ -572,72 +980,109 @@ export async function executeCode({
   };
 
   if (normLang === "pwsh" || normLang === "powershell") {
-    const bin = process.platform === "win32" ? "powershell.exe" : "pwsh";
-    if (file) {
-      const scriptPath = path.isAbsolute(file) ? file : path.resolve(workdir, file);
+    const bin =
+      process.platform === "win32"
+        ? resolveWindowsSystemBinary("System32\\WindowsPowerShell\\v1.0\\powershell.exe", "powershell.exe", childEnv)
+        : "pwsh";
+    if (trimmedFile) {
+      const scriptPath = path.isAbsolute(trimmedFile) ? trimmedFile : path.resolve(workdir, trimmedFile);
       if (process.platform === "win32" && /\.(?:bat|cmd)$/i.test(scriptPath)) {
         return runCmdBatchFile(scriptPath);
       }
-      return runProcess({
-        cmd: bin,
-        args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptPath, ...safeArgs],
-        cwd: workdir,
-        timeoutMs,
-        env
-      });
+      return executePowerShellScriptFile(bin, scriptPath);
     }
-    return runPowerShellCommand(bin, code);
+    return runPowerShellCommand(bin, effectiveCode);
   }
 
   // 4. Windows CMD
   if (normLang === "cmd" || normLang === "bat") {
-    if (!code && file) {
-      const scriptPath = path.isAbsolute(file) ? file : path.resolve(workdir, file);
+    if (trimmedFile) {
+      const scriptPath = path.isAbsolute(trimmedFile) ? trimmedFile : path.resolve(workdir, trimmedFile);
       return runCmdBatchFile(scriptPath);
+    }
+    if (effectiveCode.includes("\0")) {
+      return makeCmdError("Invalid inline cmd script: NUL byte is not allowed");
+    }
+    if (safeArgs.some((a) => a.includes('"') || /[\r\n\0]/.test(a))) {
+      return makeCmdError("Invalid script file path or argument for cmd execution");
+    }
+    if (process.platform === "win32") {
+      // A single CMD command uses interactive percent expansion. Batch arguments
+      // and multiline scripts use the .cmd parser below.
+      const commandLine = effectiveCode.replace(/[\r\n]+$/, "");
+      if (normLang === "cmd" && safeArgs.length === 0 && !/[\r\n]/.test(commandLine)) {
+        return runProcess({
+          cmd: resolveWindowsSystemBinary("System32\\cmd.exe", "cmd.exe", childEnv),
+          args: ["/d", "/s", "/c", `"${commandLine}"`],
+          cwd: workdir,
+          timeoutMs,
+          maxBytes: effMaxBytes,
+          env: childEnv,
+          windowsVerbatimArguments: true
+        });
+      }
+      let tmpCmd = "";
+      try {
+        tmpCmd = path.join(os.tmpdir(), `agy-dart-cmd-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}.cmd`);
+        const normalizedBody = (effectiveCode || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\n/g, "\r\n");
+        const scriptContent = normalizedBody ? `@echo off\r\n${normalizedBody}\r\n` : "@echo off\r\n";
+        fs.writeFileSync(tmpCmd, scriptContent, { encoding: "utf8", mode: 0o600 });
+        return await runCmdBatchFile(tmpCmd);
+      } catch (err) {
+        return makeCmdError(err && err.message ? err.message : err);
+      } finally {
+        if (tmpCmd) {
+          try {
+            fs.rmSync(tmpCmd, { force: true });
+          } catch {}
+        }
+      }
     }
     return runProcess({
       cmd: "cmd.exe",
-      args: ["/d", "/s", "/c", code || ""],
+      args: ["/d", "/s", "/c", effectiveCode || ""],
       cwd: workdir,
       timeoutMs,
-      env
+      maxBytes: effMaxBytes,
+      env: childEnv
     });
   }
 
   // 5. Default Shell
   if (process.platform === "win32") {
-    if (!code && file) {
-      const scriptPath = path.isAbsolute(file) ? file : path.resolve(workdir, file);
+    const winPsBin = resolveWindowsSystemBinary(
+      "System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      "powershell.exe",
+      childEnv
+    );
+    if (trimmedFile) {
+      const scriptPath = path.isAbsolute(trimmedFile) ? trimmedFile : path.resolve(workdir, trimmedFile);
       if (/\.(?:bat|cmd)$/i.test(scriptPath)) {
         return runCmdBatchFile(scriptPath);
       }
-      return runProcess({
-        cmd: "powershell.exe",
-        args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptPath, ...safeArgs],
-        cwd: workdir,
-        timeoutMs,
-        env
-      });
+      return executePowerShellScriptFile(winPsBin, scriptPath);
     }
-    return runPowerShellCommand("powershell.exe", code || "");
+    return runPowerShellCommand(winPsBin, effectiveCode || "");
   } else {
     const shell = process.env.SHELL || "/bin/sh";
-    if (!code && file) {
-      const scriptPath = path.isAbsolute(file) ? file : path.resolve(workdir, file);
+    if (trimmedFile) {
+      const scriptPath = path.isAbsolute(trimmedFile) ? trimmedFile : path.resolve(workdir, trimmedFile);
       return runProcess({
         cmd: shell,
         args: [scriptPath, ...safeArgs],
         cwd: workdir,
         timeoutMs,
-        env
+        maxBytes: effMaxBytes,
+        env: childEnv
       });
     }
     return runProcess({
       cmd: shell,
-      args: safeArgs.length > 0 ? ["-c", code || "", "--", ...safeArgs] : ["-c", code || ""],
+      args: safeArgs.length > 0 ? ["-c", effectiveCode || "", "--", ...safeArgs] : ["-c", effectiveCode || ""],
       cwd: workdir,
       timeoutMs,
-      env
+      maxBytes: effMaxBytes,
+      env: childEnv
     });
   }
 }

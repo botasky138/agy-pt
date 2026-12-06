@@ -17,8 +17,8 @@
     hostName === '';
   if (!isAllowedOrigin) return;
 
-  const MODULE_VERSION = '3.4.0-20261127';
-  const MODULE_BUILD = 341;
+  const MODULE_VERSION = '3.4.1-20261206';
+  const MODULE_BUILD = 342;
   const HOST_ID = 'ag-periodic-model-picker-host';
   const CLOAK_STYLE_ID = 'ag-periodic-model-picker-cloak-style';
   const HUD_HOST_ID = 'ag-pt-composer-hud';
@@ -6050,8 +6050,30 @@
       liveTps: 0,
       lastSampleMs: 0,
       lastTelemetryTurnAtMs: 0,
+      lastTelemetryStepAtMs: 0,
+      lastProgressAtMs: 0,
+      stalled: false,
+      stalledSec: 0,
     },
   };
+
+  const STREAM_STALL_THRESHOLD_SEC = 90;
+
+  function formatContextPct(rawPct, isChip = false) {
+    const p = Number(rawPct || 0);
+    if (!Number.isFinite(p) || p <= 0) return '0%';
+    if (p < 0.1) return '<0.1%';
+    if (isChip && p < 1) return `${p.toFixed(1)}%`;
+    if (isChip) return `${Math.round(p)}%`;
+    return `${p.toFixed(1)}%`;
+  }
+
+  function formatStallClock(sec) {
+    const s = Math.max(0, Math.floor(sec || 0));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+  }
 
   function formatCompactTok(n) {
     const num = Number(n || 0);
@@ -6307,6 +6329,17 @@
         ttlPct: 0,
         temp: 'cold',
         advice: 'none',
+        justCompacted: false,
+      };
+    }
+    if (tel.justCompacted) {
+      return {
+        idleSec: null,
+        ttlLeftSec: 0,
+        ttlPct: 0,
+        temp: 'cold',
+        advice: 'none',
+        justCompacted: true,
       };
     }
     const ttlSec = Number(tel.ttlSec || 300);
@@ -6329,7 +6362,7 @@
       advice = 'delay_hot_cache';
     }
 
-    return { idleSec, ttlLeftSec, ttlPct, temp, advice };
+    return { idleSec, ttlLeftSec, ttlPct, temp, advice, justCompacted: false };
   }
 
   function sampleStreamingSpeed() {
@@ -6338,16 +6371,32 @@
     let stopVisible = false;
     if (composer && composer.isConnected) {
       const stopBtn = composer.querySelector(
-        'button[aria-label*="Stop" i], button[title*="Stop" i], button[aria-label*="停止"], button[title*="停止"], button[aria-label*="Cancel" i]'
+        'button[aria-label*="Stop" i], button[title*="Stop" i], button[aria-label*="停止"], button[title*="停止"], button[aria-label*="Cancel" i], button[title*="Cancel" i], button[aria-label*="取消生成"]'
       );
       if (stopBtn && isElementVisibleForHud(stopBtn)) stopVisible = true;
     }
 
     const responses = document.querySelectorAll('[aria-label="Agent response"], [aria-label="智能体回复"]');
     const lastResp = responses.length ? responses[responses.length - 1] : null;
-    const len = lastResp ? (lastResp.textContent || '').length : 0;
+    const respLen = lastResp ? (lastResp.textContent || '').length : 0;
+
+    const thoughts = document.querySelectorAll(
+      '[data-testid*="thought" i], [aria-label*="Thought" i], [aria-label*="思考"]'
+    );
+    const lastThought = thoughts.length ? thoughts[thoughts.length - 1] : null;
+    const thoughtLen = lastThought ? (lastThought.textContent || '').length : 0;
+    const len = respLen + thoughtLen;
 
     const telTurnAt = Number(hudState.telemetry?.lastTurnAtMs || 0);
+    const telStepAt = Number(hudState.telemetry?.lastStepAtMs || 0);
+    const stepAdvanced = telStepAt > hudState.streaming.lastTelemetryStepAtMs;
+    if (stepAdvanced) {
+      hudState.streaming.lastTelemetryStepAtMs = telStepAt;
+      hudState.streaming.lastProgressAtMs = now;
+      hudState.streaming.stalled = false;
+      hudState.streaming.stalledSec = 0;
+    }
+
     if (telTurnAt > hudState.streaming.lastTelemetryTurnAtMs) {
       hudState.streaming.lastTelemetryTurnAtMs = telTurnAt;
       hudState.streaming.active = false;
@@ -6355,24 +6404,58 @@
       hudState.streaming.startedAtMs = 0;
       hudState.streaming.baseChars = len;
       hudState.streaming.lastChars = len;
+      hudState.streaming.lastProgressAtMs = now;
+      hudState.streaming.stalled = false;
+      hudState.streaming.stalledSec = 0;
       return;
     }
 
-    if (stopVisible || (len > hudState.streaming.lastChars && hudState.streaming.lastChars > 0)) {
+    const textGrew = len > hudState.streaming.lastChars && hudState.streaming.lastChars > 0;
+    const textChanged = len !== hudState.streaming.lastChars;
+    const awaitingTools = Boolean(
+      hudState.telemetry?.awaitingToolResult || Number(hudState.telemetry?.pendingToolCalls || 0) > 0
+    );
+
+    if (stopVisible || textGrew) {
       if (!hudState.streaming.active) {
         hudState.streaming.active = true;
         hudState.streaming.startedAtMs = now;
         hudState.streaming.baseChars = Math.max(0, len - 20);
+        hudState.streaming.lastProgressAtMs = now;
       }
       const elapsedSec = Math.max(0.5, (now - hudState.streaming.startedAtMs) / 1000);
       const deltaChars = Math.max(0, len - hudState.streaming.baseChars);
       if (deltaChars >= 12) {
         hudState.streaming.liveTps = Math.round(((deltaChars / 3.4) / elapsedSec) * 10) / 10;
       }
-      hudState.streaming.lastSampleMs = now;
+      if (textChanged || stepAdvanced) {
+        hudState.streaming.lastProgressAtMs = now;
+        hudState.streaming.lastSampleMs = now;
+      }
     } else if (hudState.streaming.active && now - hudState.streaming.lastSampleMs > 2500) {
       hudState.streaming.active = false;
     }
+
+    if (stopVisible && !awaitingTools) {
+      if (!hudState.streaming.lastProgressAtMs) {
+        hudState.streaming.lastProgressAtMs = now;
+      }
+      const silentSec = Math.max(0, Math.floor((now - hudState.streaming.lastProgressAtMs) / 1000));
+      if (silentSec >= STREAM_STALL_THRESHOLD_SEC) {
+        hudState.streaming.stalled = true;
+        hudState.streaming.stalledSec = silentSec;
+      } else {
+        hudState.streaming.stalled = false;
+        hudState.streaming.stalledSec = 0;
+      }
+    } else {
+      if (awaitingTools) {
+        hudState.streaming.lastProgressAtMs = now;
+      }
+      hudState.streaming.stalled = false;
+      hudState.streaming.stalledSec = 0;
+    }
+
     hudState.streaming.lastChars = len;
   }
 
@@ -6382,39 +6465,63 @@
     const light = detectLightTheme();
     const showRing = hudPrefs.enabled && hudPrefs.contextRing;
     const showSpeed = hudPrefs.enabled && hudPrefs.speedBadge;
+    const isStalled = hudPrefs.enabled && hudState.streaming.stalled;
+    const stalledClock = isStalled ? formatStallClock(hudState.streaming.stalledSec) : '';
 
-    if (!showRing && !showSpeed) {
+    if (!showRing && !showSpeed && !isStalled) {
       hudState.hudHostEl.style.display = 'none';
       return;
     }
     hudState.hudHostEl.style.display = 'inline-flex';
 
-    const usedPct = tel && tel.turns > 0 ? Math.min(100, Math.max(0, Number(tel.usedPct || 0))) : 0;
+    const hasTurns = Boolean(tel && tel.turns > 0);
+    const rawPct =
+      hasTurns && tel.windowTokens > 0
+        ? Math.max(0, (Number(tel.currentContextTokens || 0) / Number(tel.windowTokens)) * 100)
+        : hasTurns
+          ? Math.max(0, Number(tel.usedPct || 0))
+          : 0;
+    const isOverLimit = Boolean(
+      hasTurns && (rawPct > 100 || (tel.windowTokens > 0 && Number(tel.currentContextTokens || 0) > Number(tel.windowTokens)))
+    );
+    const ringPct = Math.min(100, Math.max(0, rawPct));
     const ringColor =
-      tel?.watermark === 'critical' ? '#ef4444' : tel?.watermark === 'warn' ? '#f59e0b' : '#34d399';
+      isOverLimit || tel?.watermark === 'critical'
+        ? '#ef4444'
+        : tel?.watermark === 'warn'
+          ? '#f59e0b'
+          : '#34d399';
     const cacheInfo = computeEffectiveCacheView(tel);
     const tempDotColor =
       cacheInfo.temp === 'hot' ? '#34d399' : cacheInfo.temp === 'warm' ? '#f59e0b' : '#64748b';
 
-    const ctxLabel = tel && tel.turns > 0 ? `${Math.round(usedPct)}%` : '--';
-    const isLive = hudState.streaming.active && hudState.streaming.liveTps > 0;
+    const ctxLabel = hasTurns ? formatContextPct(rawPct, true) : '--';
+    const isLive = hudState.streaming.active && hudState.streaming.liveTps > 0 && !isStalled;
     const displayTps = isLive ? hudState.streaming.liveTps : Number(tel?.lastTps || 0);
     const speedLabel = displayTps > 0 ? `${isLive ? '~' : ''}${Math.round(displayTps)} t/s` : '--';
 
-    const key = `${light ? 'L' : 'D'}|${showRing}|${showSpeed}|${ctxLabel}|${ringColor}|${tempDotColor}|${speedLabel}|${isLive}|${hudState.popoverOpen}`;
+    const key = `${light ? 'L' : 'D'}|${showRing}|${showSpeed}|${ctxLabel}|${isOverLimit}|${ringColor}|${tempDotColor}|${speedLabel}|${isLive}|${isStalled}|${stalledClock}|${hudState.popoverOpen}`;
     if (key === hudState.lastChipKey) return;
     hudState.lastChipKey = key;
 
     const r = 5.4;
     const circ = 2 * Math.PI * r;
-    const dash = ((usedPct / 100) * circ).toFixed(2);
-    const gap = Math.max(0, circ - Number(dash)).toFixed(2);
+    const dash = isOverLimit
+      ? circ.toFixed(2)
+      : rawPct > 0
+        ? Math.max(0.8, (ringPct / 100) * circ).toFixed(2)
+        : '0.00';
+    const gap = isOverLimit ? '0.00' : Math.max(0, circ - Number(dash)).toFixed(2);
     const trackStroke = light ? 'rgba(15,23,42,0.14)' : 'rgba(255,255,255,0.14)';
     const chipBg = light ? 'rgba(15,23,42,0.05)' : 'rgba(255,255,255,0.06)';
     const chipHover = light ? 'rgba(15,23,42,0.1)' : 'rgba(255,255,255,0.12)';
     const chipBorder = light ? 'rgba(15,23,42,0.1)' : 'rgba(255,255,255,0.1)';
     const txtColor = light ? '#1e293b' : '#e2e8f0';
     const mutedColor = light ? '#64748b' : '#94a3b8';
+    const overTxtColor = isOverLimit ? '#ef4444' : txtColor;
+    const stallBg = light ? 'rgba(245,158,11,0.12)' : 'rgba(245,158,11,0.14)';
+    const stallBorder = light ? 'rgba(217,119,6,0.42)' : 'rgba(245,158,11,0.45)';
+    const stallColor = light ? '#b45309' : '#fbbf24';
 
     hudState.hudShadow.innerHTML = `
       <style>
@@ -6429,6 +6536,7 @@
         }
         .chip:hover { background: ${chipHover}; }
         .chip.is-open { border-color: #38bdf8; }
+        .chip.is-stall { border-color: ${stallBorder}; background: ${stallBg}; color: ${stallColor}; }
         .temp-dot { width: 5px; height: 5px; border-radius: 50%; flex-shrink: 0; }
         .speed-ico { color: ${isLive ? '#38bdf8' : mutedColor}; font-size: 10px; line-height: 1; }
         .pulse { animation: agyPtPulse 1.1s ease-in-out infinite; }
@@ -6436,13 +6544,13 @@
       </style>
       ${
         showRing
-          ? `<button type="button" class="chip ${hudState.popoverOpen ? 'is-open' : ''}" data-hud-act="toggle" title="上下文水位 & 缓存状态 (点击展开)">
+          ? `<button type="button" class="chip ${hudState.popoverOpen ? 'is-open' : ''}" data-hud-act="toggle" title="${isOverLimit ? '上下文已超出模型窗口上限 (点击展开)' : '上下文水位 & 缓存状态 (点击展开)'}">
               <svg width="14" height="14" viewBox="0 0 14 14" style="display:block;flex-shrink:0;">
                 <circle cx="7" cy="7" r="${r}" fill="none" stroke="${trackStroke}" stroke-width="1.8" />
                 <circle cx="7" cy="7" r="${r}" fill="none" stroke="${ringColor}" stroke-width="1.8" stroke-linecap="round"
                   stroke-dasharray="${dash} ${gap}" transform="rotate(-90 7 7)" />
               </svg>
-              <span>${escHtml(ctxLabel)}</span>
+              <span style="color:${overTxtColor};">${escHtml(ctxLabel)}</span>
               <span class="temp-dot" style="background:${tempDotColor};"></span>
             </button>`
           : ''
@@ -6452,6 +6560,13 @@
           ? `<button type="button" class="chip ${hudState.popoverOpen ? 'is-open' : ''}" data-hud-act="toggle" title="生成速度 tok/s (点击展开)">
               <span class="speed-ico ${isLive ? 'pulse' : ''}">⚡</span>
               <span>${escHtml(speedLabel)}</span>
+            </button>`
+          : ''
+      }
+      ${
+        isStalled
+          ? `<button type="button" class="chip is-stall ${hudState.popoverOpen ? 'is-open' : ''}" data-hud-act="toggle" title="纯只读静默断流提醒：已连续 ${escHtml(stalledClock)} 无新输出或步骤推进，不自动取消或重发">
+              <span>⚠ 断流 ${escHtml(stalledClock)}</span>
             </button>`
           : ''
       }
@@ -6525,11 +6640,21 @@
     const cacheInfo = computeEffectiveCacheView(tel);
     const modelInfo = resolveModelInfoForButton(hudState.modelBtn);
     const quota = modelInfo.quota;
-    const usedPct = tel && tel.turns > 0 ? Math.min(100, Math.max(0, Number(tel.usedPct || 0))) : 0;
-    const ctxText = tel && tel.turns > 0
-      ? `${formatCompactTok(tel.currentContextTokens)} / ${formatCompactTok(tel.windowTokens)} (${usedPct.toFixed(1)}%)`
+    const hasTurns = Boolean(tel && tel.turns > 0);
+    const rawPct =
+      hasTurns && tel.windowTokens > 0
+        ? Math.max(0, (Number(tel.currentContextTokens || 0) / Number(tel.windowTokens)) * 100)
+        : hasTurns
+          ? Math.max(0, Number(tel.usedPct || 0))
+          : 0;
+    const isOverLimit = Boolean(
+      hasTurns && (rawPct > 100 || (tel.windowTokens > 0 && Number(tel.currentContextTokens || 0) > Number(tel.windowTokens)))
+    );
+    const usedPct = Math.min(100, Math.max(0, rawPct));
+    const ctxText = hasTurns
+      ? `${formatCompactTok(tel.currentContextTokens)} / ${formatCompactTok(tel.windowTokens)} (${formatContextPct(rawPct, false)}${isOverLimit ? ' · 已超限' : ''})`
       : '暂无本会话日志数据';
-    const hitRatePct = tel && tel.turns > 0 ? `${(Number(tel.weightedHitRate || 0) * 100).toFixed(1)}%` : '--';
+    const hitRatePct = hasTurns ? `${(Number(tel.weightedHitRate || 0) * 100).toFixed(1)}%` : '--';
 
     const tempMap = {
       hot: { label: 'HOT 热缓存', color: '#34d399' },
@@ -6537,11 +6662,19 @@
       cold: { label: 'COLD 已冷却', color: '#94a3b8' },
     };
     const tempMeta = tempMap[cacheInfo.temp] || tempMap.cold;
-    const ttlText = cacheInfo.temp === 'cold' ? '已过期 (可安全压缩)' : `剩余 ${formatCountdownSec(cacheInfo.ttlLeftSec)}`;
+    const ttlText = cacheInfo.justCompacted
+      ? '刚完成压缩 · 缓存待重建'
+      : cacheInfo.temp === 'cold'
+        ? '已过期 (可安全压缩)'
+        : `剩余 ${formatCountdownSec(cacheInfo.ttlLeftSec)}`;
 
     let adviceText = '水位健康，继续保持即可。';
-    if (cacheInfo.advice === 'critical_compact') {
-      adviceText = '已接近窗口红线，建议做完本步后 /compact。';
+    if (cacheInfo.justCompacted) {
+      adviceText = '刚完成上下文压缩，待下一轮响应后重建热缓存。';
+    } else if (isOverLimit || cacheInfo.advice === 'critical_compact') {
+      adviceText = isOverLimit
+        ? '上下文已超出窗口上限，建议立即执行 /compact。'
+        : '已接近窗口红线，建议做完本步后 /compact。';
     } else if (cacheInfo.advice === 'opportunistic_cold_compact') {
       adviceText = '缓存已冷却且占用 ≥30%，现在 /compact 最划算。';
     } else if (cacheInfo.advice === 'delay_hot_cache') {
@@ -6561,7 +6694,9 @@
     const text = light ? '#0f172a' : '#f1f5f9';
     const muted = light ? '#64748b' : '#94a3b8';
     const barTrack = light ? 'rgba(15,23,42,0.1)' : 'rgba(255,255,255,0.1)';
-    const ctxBarColor = tel?.watermark === 'critical' ? '#ef4444' : tel?.watermark === 'warn' ? '#f59e0b' : '#34d399';
+    const ctxBarColor = isOverLimit || tel?.watermark === 'critical' ? '#ef4444' : tel?.watermark === 'warn' ? '#f59e0b' : '#34d399';
+    const stallPopColor = light ? '#b45309' : '#fbbf24';
+    const stallClock = hudState.streaming.stalled ? formatStallClock(hudState.streaming.stalledSec) : '';
 
     const modeOptions = [
       { id: 'dual', label: '双圈' },
@@ -6606,13 +6741,13 @@
         </div>
 
         <div class="sec">
-          <div class="row"><span class="lbl">上下文占用</span><span class="val">${escHtml(ctxText)}</span></div>
+          <div class="row"><span class="lbl">上下文占用</span><span class="val" style="color:${isOverLimit ? '#ef4444' : text};">${escHtml(ctxText)}</span></div>
           <div class="bar"><div class="fill" style="width:${usedPct}%;background:${ctxBarColor};"></div></div>
           <div class="row" style="margin-top:6px;">
             <span class="lbl">缓存命中 <strong style="color:${text}">${escHtml(hitRatePct)}</strong></span>
             <span class="val" style="color:${tempMeta.color}">${escHtml(tempMeta.label)} · ${escHtml(ttlText)}</span>
           </div>
-          <div class="bar"><div class="fill" style="width:${cacheInfo.ttlPct}%;background:${tempMeta.color};"></div></div>
+          ${cacheInfo.justCompacted ? '' : `<div class="bar"><div class="fill" style="width:${cacheInfo.ttlPct}%;background:${tempMeta.color};"></div></div>`}
           <div class="hint">${escHtml(adviceText)}</div>
         </div>
 
@@ -6622,6 +6757,11 @@
             <span class="val">${tel?.lastTps ? `${tel.lastTps} / ${tel.avgTps} tok/s` : '--'}</span>
           </div>
           <div class="hint">上轮输出 ${tel?.lastOutputTokens || 0} tok (${tel?.lastDurationSec || 0}s) · 本会话共 ${tel?.turns || 0} 轮</div>
+          ${
+            hudState.streaming.stalled
+              ? `<div class="hint" style="color:${stallPopColor};">疑似静默断流 (${escHtml(stallClock)}) · 仅只读提示，不干扰原生请求</div>`
+              : ''
+          }
         </div>
 
         <div class="sec">
@@ -6816,10 +6956,14 @@
   }
 
   hudState.ttlTimer = setInterval(() => {
+    if (hudState.composerEl && hudState.composerEl.isConnected) {
+      sampleStreamingSpeed();
+    }
+    if (hudState.streaming.active || hudState.streaming.stalled || hudState.telemetry) {
+      renderHudChips();
+    }
     if (hudState.popoverOpen) {
       renderHudPopover();
-    } else if (hudState.telemetry) {
-      renderHudChips();
     }
   }, 1000);
 
@@ -7026,6 +7170,12 @@
       return {
         prefs: { ...hudPrefs },
         telemetry: hudState.telemetry ? { ...hudState.telemetry } : null,
+        streaming: {
+          active: !!hudState.streaming.active,
+          liveTps: Number(hudState.streaming.liveTps || 0),
+          stalled: !!hudState.streaming.stalled,
+          stalledSec: Number(hudState.streaming.stalledSec || 0),
+        },
         hasComposer: Boolean(hudState.composerEl && hudState.composerEl.isConnected),
         hasHalo: Boolean(hudState.haloEl && hudState.haloEl.isConnected),
         hasWidgets: Boolean(hudState.hudHostEl && hudState.hudHostEl.isConnected),

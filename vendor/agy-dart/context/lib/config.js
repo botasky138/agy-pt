@@ -11,6 +11,7 @@ import path from "node:path";
 
 export const CONFIG_DEFAULTS = Object.freeze({
   dbPath: null,
+  defaultCwd: null,
   compileCache: true,
   compileCacheDir: null,
   stablePrefixOnly: false,
@@ -18,12 +19,17 @@ export const CONFIG_DEFAULTS = Object.freeze({
   repoHubs: true,
   readHook: true,
   readGuardMode: "soft",
+  readGuardHeadOverwrite: false,
   readDedup: true,
   readDedupMaxSteps: 40,
+  readDedupMaxTurns: 12,
+  readDedupMaxDeltaTokens: 50000,
+  readDedupMinBytes: 4096,
   diffRead: false, // Opt-in until multi-turn/fork baseline freshness is battle-tested
   diffReadMaxTurns: 12,
   diffReadMaxAgeMs: 15 * 60 * 1000,
   maxReadBytes: null,
+  inlineOutlineMaxBytes: 524288,
   noiseMaxReadBytes: 16384,
   reviewMaxReadBytes: 131072,
   shellDumpMaxBytes: 16384,
@@ -32,18 +38,85 @@ export const CONFIG_DEFAULTS = Object.freeze({
   maxLineRange: null,
   maxOutputBytes: 8100,
   execTimeoutMs: 120000,
+  execEnvAllowlist: Object.freeze([]),
   cliFilter: true,
   cliFilterAsyncBypassMs: 2000,
   outlineDb: true,
   searchCacheTtlMs: 15000,
   cacheWatch: true,
+  // Opt-in only until Antigravity fixes upstream ScrubInternalFields map<string, string> panic (#1394 / #1845)
+  cacheWatchInlineAlerts: false,
+  quotaWatch: true,
+  thinkingBurnAlert: true,
+  thinkingBurnMinTokens: 30000,
+  thinkingBurnMinCostSharePct: 60,
+  postCompactAutoInject: true,
+  postCompactAnchorMaxBytes: 1500,
+  highReasoningSoftCompactRatio: 0.50,
   cacheTtlSec: null,
   windowTokens: null,
   warnTokens: null,
   criticalTokens: null,
   secretRedaction: true,
   sensitiveFileGuard: "off",
-  allowPrivateUrls: false
+  allowPrivateUrls: false,
+  stallWatchdog: true,
+  watchdogPollMs: 5000,
+  watchdogSuspectRatio: 0.6,
+  watchdogLlmLowSec: 120,
+  watchdogLlmHighSec: 240,
+  watchdogLlmMultimodalSec: 360,
+  watchdogLlmReasoningSec: 600,
+  watchdogLlmCompoundSec: 900,
+  watchdogToolCmdSec: 300,
+  watchdogToolFastSec: 90,
+  watchdogSubagentSec: 1200,
+  watchdogDesktopNotify: false,
+  watchdogNotifyCooldownSec: 300,
+  idleWakeupGuard: "block",
+  idleWakeupDesktopNotify: false,
+  idleWakeupSpinCooldownSec: 300,
+  daemonAutoPromoteMinTimeoutSec: 1800,
+  ttlDesktopNotify: false,
+  ttlNotifyLeadSec: 60,
+  ttlNotifyMinTokens: 60000,
+  ttlKeepalive: false,
+  ttlKeepaliveMaxCount: 1,
+  ttlKeepaliveIntervalSec: 0,
+  ttlKeepaliveLeadSec: 60,
+  ttlKeepaliveMinRemainSec: 15,
+  ttlKeepaliveMinContextPct: 15,
+  ttlKeepaliveMinTokens: 0,
+  watermarkDesktopNotify: null,
+  toolLoading: "fast-eager",
+  autoUpdateCheck: true,
+  autoUpdateInstall: false,
+  safetyAudit: true,
+  safetyDesktopNotify: false,
+  safetyLogPaths: Object.freeze([]),
+  safetyStatePath: null,
+  safetyWindowHours: 5,
+  safetyPrecheckWarnCount: 3500,
+  safetyPrecheckLimit: 4400,
+  safetyHeavyBurstCount: 3,
+  safetyHeavyBurstWindowMin: 5,
+  safetyStickyCharThreshold: 150000,
+  memoryBank: false,
+  memoryDir: null,
+  memoryAutoDistill: true,
+  memoryMaxIndexLines: 200,
+  memoryMaxTopicBytes: 32768,
+  remoteNotifyEnabled: false,
+  remoteNotifyChannel: "webhook",
+  remoteNotifyUrl: "",
+  remoteNotifyToken: "",
+  remoteNotifyTarget: "",
+  remoteNotifyEvents: Object.freeze(["stall", "safety_monitor", "watermark_critical", "keepalive_exhausted"]),
+  remoteNotifyCooldownSec: 300,
+  remoteNotifyTimeoutMs: 5000,
+  popoutBrowser: "auto",
+  popoutBrowserPath: "",
+  uiLang: "en"
 });
 
 let cachedFileState = {
@@ -54,6 +127,13 @@ let cachedFileState = {
   data: null,
   error: null
 };
+
+let activeScopedSnapshot = null;
+let configStatCount = 0;
+
+export function getConfigStatCount() {
+  return configStatCount;
+}
 
 export function getConfigPath(env = process.env) {
   const custom = typeof env?.AGY_DART_CONFIG_PATH === "string" ? env.AGY_DART_CONFIG_PATH.trim() : "";
@@ -101,12 +181,73 @@ function clampInt(n, min, max) {
   return Math.min(max, Math.max(min, Math.floor(n)));
 }
 
+function parseRatio(raw, min = 0.25, max = 0.95) {
+  const n = parsePositiveNumber(raw);
+  if (n === undefined) return undefined;
+  return Math.min(max, Math.max(min, Number(n.toFixed(3))));
+}
+
+function parseRatioOrZero(raw, min = 0.25, max = 0.75) {
+  if (raw === undefined || raw === null || typeof raw === "boolean") return undefined;
+  if (typeof raw === "string" && raw.trim() === "") return undefined;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return undefined;
+  if (n === 0) return 0;
+  return Math.min(max, Math.max(min, Number(n.toFixed(3))));
+}
+
 function parseGuardMode(raw) {
   if (raw === undefined || raw === null) return undefined;
   const s = String(raw).trim().toLowerCase();
   if (s === "deny" || s === "block" || s === "strict") return "deny";
   if (s === "warn" || s === "1" || s === "true" || s === "remind") return "warn";
   if (s === "off" || s === "0" || s === "false" || s === "none") return "off";
+  return undefined;
+}
+
+export function parseUiLang(raw) {
+  if (raw === undefined || raw === null) return undefined;
+  const s = String(raw).trim().toLowerCase();
+  if (!s) return undefined;
+  if (s === "zh" || s === "cn" || s.startsWith("zh-") || s.startsWith("zh_")) return "zh";
+  if (s === "en" || s.startsWith("en-") || s.startsWith("en_")) return "en";
+  return undefined;
+}
+
+export function parsePopoutBrowser(raw) {
+  if (raw === undefined || raw === null) return undefined;
+  const s = String(raw).trim().toLowerCase();
+  if (!s) return undefined;
+  if (s === "auto") return "auto";
+  if (s === "island" || s === "native" || s === "wpf" || s === "wpf-island") return "island";
+  if (s === "firefox" || s === "ff" || s === "mozilla" || s === "firefox-esr") return "firefox";
+  if (s === "edge" || s === "msedge") return "edge";
+  if (s === "chrome" || s === "google-chrome" || s === "googlechrome") return "chrome";
+  if (s === "brave" || s === "brave-browser") return "brave";
+  if (s === "chromium" || s === "chromium-browser") return "chromium";
+  if (s === "default" || s === "system") return "default";
+  return undefined;
+}
+
+export function parsePopoutBrowserPath(raw) {
+  if (raw === undefined || raw === null) return undefined;
+  let s = String(raw).trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    s = s.slice(1, -1).trim();
+  }
+  if (!s || s.length > 360 || /[\0\r\n"'<>`]/.test(s)) return undefined;
+  return s;
+}
+
+export function parseToolLoading(raw) {
+  if (raw === undefined || raw === null) return undefined;
+  const s = String(raw).trim().toLowerCase();
+  if (!s) return undefined;
+  if (s === "fast-eager" || s === "fast_eager" || s === "fasteager" || s === "hybrid" || s === "default") {
+    return "fast-eager";
+  }
+  if (s === "lazy" || s === "on-demand" || s === "ondemand") return "lazy";
+  if (s === "eager" || s === "all-eager" || s === "alleager" || s === "all") return "eager";
   return undefined;
 }
 
@@ -179,14 +320,119 @@ function parseExemptPaths(raw) {
   return out;
 }
 
+function parseSafetyLogPaths(raw) {
+  if (raw === undefined || raw === null) return undefined;
+  let items;
+  if (Array.isArray(raw)) {
+    items = raw;
+  } else if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    // On Windows use `;` or newline (preserve drive colons like D:\...); on POSIX also allow `:`
+    const sepRe = process.platform === "win32" ? /[;\r\n]+/ : /[:;\r\n]+/;
+    items = trimmed.split(sepRe);
+  } else {
+    return undefined;
+  }
+  const out = [];
+  const seen = new Set();
+  for (const item of items) {
+    if (typeof item !== "string") continue;
+    const clean = item.trim();
+    if (!clean || clean.length > 512 || /[\x00-\x1f\x7f]/.test(clean)) continue;
+    if (!seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+      if (out.length >= 16) break;
+    }
+  }
+  return out;
+}
+
+function parseEnvNameList(raw) {
+  if (raw === undefined || raw === null) return undefined;
+  let items = [];
+  if (Array.isArray(raw)) {
+    items = raw;
+  } else if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    items = trimmed.split(/[\s,;]+/);
+  } else {
+    return undefined;
+  }
+  const out = [];
+  const seen = new Set();
+  for (const item of items) {
+    if (typeof item !== "string") continue;
+    const clean = item.trim();
+    if (!clean || !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(clean)) continue;
+    const key = process.platform === "win32" ? clean.toUpperCase() : clean;
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(clean);
+      if (out.length >= 64) break;
+    }
+  }
+  return out;
+}
+
+const VALID_REMOTE_NOTIFY_CHANNELS = new Set(["webhook", "telegram", "feishu", "dingtalk", "bark", "ntfy"]);
+const VALID_REMOTE_NOTIFY_EVENTS = new Set(["stall", "safety_monitor", "watermark_critical", "keepalive_exhausted"]);
+
+export function parseRemoteNotifyChannel(raw) {
+  if (raw === undefined || raw === null) return undefined;
+  const s = String(raw).trim().toLowerCase();
+  if (!s) return undefined;
+  if (s === "lark") return "feishu";
+  return VALID_REMOTE_NOTIFY_CHANNELS.has(s) ? s : undefined;
+}
+
+export function parseRemoteNotifyEvents(raw) {
+  if (raw === undefined || raw === null) return undefined;
+  let items;
+  let fromString = false;
+  if (Array.isArray(raw)) {
+    items = raw;
+  } else if (typeof raw === "string") {
+    fromString = true;
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    items = trimmed.split(/[\s,;]+/);
+  } else {
+    return undefined;
+  }
+  const out = [];
+  const seen = new Set();
+  for (const item of items) {
+    if (typeof item !== "string") continue;
+    const clean = item.trim().toLowerCase();
+    if (!VALID_REMOTE_NOTIFY_EVENTS.has(clean)) continue;
+    if (!seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  if (fromString && out.length === 0) return undefined;
+  return out;
+}
+
 export function loadConfigFile(configPath = getConfigPath()) {
   const resolved = path.resolve(configPath);
+  let stat;
   try {
-    if (!fs.existsSync(resolved)) {
+    configStatCount += 1;
+    stat = fs.statSync(resolved);
+  } catch (err) {
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
       cachedFileState = { path: resolved, exists: false, mtimeMs: -1, size: -1, data: {}, error: null };
       return { exists: false, data: {}, error: null, path: resolved };
     }
-    const stat = fs.statSync(resolved);
+    const errMsg = err instanceof Error ? err.message : String(err);
+    cachedFileState = { path: resolved, exists: true, mtimeMs: -1, size: -1, data: {}, error: errMsg };
+    return { exists: true, data: {}, error: errMsg, path: resolved };
+  }
+  try {
     if (
       cachedFileState.path === resolved &&
       cachedFileState.exists &&
@@ -218,6 +464,58 @@ export function loadConfigFile(configPath = getConfigPath()) {
 
 export function resetConfigCache() {
   cachedFileState = { path: null, exists: false, mtimeMs: -1, size: -1, data: null, error: null };
+  activeScopedSnapshot = null;
+}
+
+/**
+ * Execute a synchronous callback with a single shared config snapshot so repeated
+ * `getConfigSnapshot()` / `getEffectiveConfig()` lookups inside one tick or request
+ * reuse the same snapshot without repeating `fs.statSync` on `config.json`.
+ * Lazy by default: performs 0 stats if the callback never reads default config.
+ */
+export function withConfigSnapshot(optionsOrFn, maybeFn) {
+  const fn = typeof optionsOrFn === "function" ? optionsOrFn : maybeFn;
+  const opts =
+    typeof optionsOrFn === "function"
+      ? {}
+      : optionsOrFn && typeof optionsOrFn === "object"
+        ? optionsOrFn
+        : {};
+  if (typeof fn !== "function") {
+    throw new TypeError("withConfigSnapshot requires a callback function");
+  }
+  const isPrebuiltSnap = Boolean(
+    opts &&
+      typeof opts.configPath === "string" &&
+      opts.values &&
+      typeof opts.values === "object" &&
+      opts.sources &&
+      typeof opts.sources === "object"
+  );
+  const env = isPrebuiltSnap ? process.env : opts.env || process.env;
+  if (!isPrebuiltSnap && !opts.fresh && !opts.configPath && activeScopedSnapshot && activeScopedSnapshot.env === env) {
+    return fn(activeScopedSnapshot.snapshot);
+  }
+  const prev = activeScopedSnapshot;
+  const scope = isPrebuiltSnap
+    ? { env, configPath: opts.configPath, snapshot: opts, lazy: false }
+    : opts.eager === true
+      ? (() => {
+          const snap = getConfigSnapshot({ ...opts, env, fresh: true });
+          return { env, configPath: snap.configPath, snapshot: snap, lazy: false };
+        })()
+      : {
+          env,
+          configPath: opts.configPath ? path.resolve(opts.configPath) : null,
+          snapshot: null,
+          lazy: true
+        };
+  activeScopedSnapshot = scope;
+  try {
+    return fn(scope.snapshot);
+  } finally {
+    activeScopedSnapshot = prev;
+  }
 }
 
 /**
@@ -226,12 +524,24 @@ export function resetConfigCache() {
 export function getConfigSnapshot(options = {}) {
   const env = options.env || process.env;
   const configPath = options.configPath ? path.resolve(options.configPath) : getConfigPath(env);
+  if (
+    !options.fresh &&
+    activeScopedSnapshot &&
+    activeScopedSnapshot.env === env &&
+    activeScopedSnapshot.snapshot &&
+    activeScopedSnapshot.configPath === configPath
+  ) {
+    return activeScopedSnapshot.snapshot;
+  }
   const loaded = loadConfigFile(configPath);
   const cfg = loaded.data || {};
   const values = {
     ...CONFIG_DEFAULTS,
     exemptExtensions: [],
-    exemptPaths: []
+    exemptPaths: [],
+    execEnvAllowlist: [],
+    safetyLogPaths: [],
+    remoteNotifyEvents: [...CONFIG_DEFAULTS.remoteNotifyEvents]
   };
   const sources = {};
   for (const k of Object.keys(CONFIG_DEFAULTS)) {
@@ -257,6 +567,7 @@ export function getConfigSnapshot(options = {}) {
 
   // 1. Storage & compile cache
   pick("dbPath", envStr("AGY_DART_DB_PATH") ?? envStr("CONTEXT_MODE_DB_PATH"), cfgStr("dbPath"));
+  pick("defaultCwd", envStr("AGY_DART_WORKSPACE") ?? envStr("AGY_DART_DEFAULT_CWD"), cfgStr("defaultCwd"));
   pick(
     "compileCache",
     parseDisableEnvFlag(env?.AGY_DART_DISABLE_COMPILE_CACHE),
@@ -272,11 +583,35 @@ export function getConfigSnapshot(options = {}) {
   // 3. Read guards & three-state diff-read (default OFF)
   pick("readHook", parseDisableEnvFlag(env?.AGY_DART_DISABLE_READ_HOOK), cfgBool("readHook"));
   pick("readGuardMode", parseReadGuardMode(env?.AGY_DART_READ_GUARD_MODE), parseReadGuardMode(cfg.readGuardMode));
+  let readGuardHeadOverwriteEnv;
+  if (parseEnvBool(env?.AGY_DART_DISABLE_READ_GUARD_HEAD_OVERWRITE) === true) {
+    readGuardHeadOverwriteEnv = false;
+  } else {
+    readGuardHeadOverwriteEnv =
+      parseEnvBool(env?.AGY_DART_READ_GUARD_HEAD_OVERWRITE) ??
+      parseDisableEnvFlag(env?.AGY_DART_DISABLE_READ_GUARD_HEAD_OVERWRITE);
+  }
+  pick("readGuardHeadOverwrite", readGuardHeadOverwriteEnv, cfgBool("readGuardHeadOverwrite"));
   pick("readDedup", parseDisableEnvFlag(env?.AGY_DART_DISABLE_READ_DEDUP), cfgBool("readDedup"));
   pick(
     "readDedupMaxSteps",
     clampInt(parseNonNegativeInt(env?.AGY_DART_READ_DEDUP_MAX_STEPS), 0, 10000),
     clampInt(parseNonNegativeInt(cfg.readDedupMaxSteps), 0, 10000)
+  );
+  pick(
+    "readDedupMaxTurns",
+    clampInt(parseNonNegativeInt(env?.AGY_DART_READ_DEDUP_MAX_TURNS), 0, 10000),
+    clampInt(parseNonNegativeInt(cfg.readDedupMaxTurns), 0, 10000)
+  );
+  pick(
+    "readDedupMaxDeltaTokens",
+    clampInt(parseNonNegativeInt(env?.AGY_DART_READ_DEDUP_MAX_DELTA_TOKENS), 0, 2000000),
+    clampInt(parseNonNegativeInt(cfg.readDedupMaxDeltaTokens), 0, 2000000)
+  );
+  pick(
+    "readDedupMinBytes",
+    clampInt(parseNonNegativeInt(env?.AGY_DART_READ_DEDUP_MIN_BYTES), 0, 10 * 1024 * 1024),
+    clampInt(parseNonNegativeInt(cfg.readDedupMinBytes), 0, 10 * 1024 * 1024)
   );
   let diffEnv;
   if (parseEnvBool(env?.AGY_DART_DISABLE_DIFF_READ) === true) {
@@ -300,6 +635,7 @@ export function getConfigSnapshot(options = {}) {
     parseNonNegativeInt(env?.AGY_DART_MAX_READ_BYTES) ?? parseNonNegativeInt(env?.CONTEXT_MODE_MAX_READ_BYTES),
     parseNonNegativeInt(cfg.maxReadBytes)
   );
+  pick("inlineOutlineMaxBytes", parseNonNegativeInt(env?.AGY_DART_INLINE_OUTLINE_MAX_BYTES), parseNonNegativeInt(cfg.inlineOutlineMaxBytes));
   pick(
     "noiseMaxReadBytes",
     parseNonNegativeInt(env?.AGY_DART_NOISE_MAX_READ_BYTES),
@@ -340,6 +676,11 @@ export function getConfigSnapshot(options = {}) {
     clampInt(parsePositiveInt(env?.AGY_DART_EXEC_TIMEOUT_MS), 1000, 300000),
     clampInt(parsePositiveInt(cfg.execTimeoutMs), 1000, 300000)
   );
+  pick(
+    "execEnvAllowlist",
+    parseEnvNameList(env?.AGY_DART_EXEC_ENV_ALLOWLIST),
+    parseEnvNameList(cfg.execEnvAllowlist)
+  );
 
   // 4. CLI filter & fast MCP caches
   pick("cliFilter", parseDisableEnvFlag(env?.AGY_DART_DISABLE_CLI_FILTER), cfgBool("cliFilter"));
@@ -357,6 +698,62 @@ export function getConfigSnapshot(options = {}) {
 
   // 5. PreInvocation KV-cache watch & thresholds
   pick("cacheWatch", parseDisableEnvFlag(env?.AGY_DART_DISABLE_CACHE_WATCH), cfgBool("cacheWatch"));
+  let cacheWatchInlineAlertsEnv;
+  if (parseEnvBool(env?.AGY_DART_DISABLE_CACHE_WATCH_INLINE_ALERTS) === true) {
+    cacheWatchInlineAlertsEnv = false;
+  } else {
+    cacheWatchInlineAlertsEnv =
+      parseEnvBool(env?.AGY_DART_CACHE_WATCH_INLINE_ALERTS) ??
+      parseDisableEnvFlag(env?.AGY_DART_DISABLE_CACHE_WATCH_INLINE_ALERTS);
+  }
+  pick("cacheWatchInlineAlerts", cacheWatchInlineAlertsEnv, cfgBool("cacheWatchInlineAlerts"));
+  let quotaWatchEnv;
+  if (parseEnvBool(env?.AGY_DART_DISABLE_QUOTA_WATCH) === true) {
+    quotaWatchEnv = false;
+  } else {
+    quotaWatchEnv =
+      parseEnvBool(env?.AGY_DART_QUOTA_WATCH) ??
+      parseDisableEnvFlag(env?.AGY_DART_DISABLE_QUOTA_WATCH);
+  }
+  pick("quotaWatch", quotaWatchEnv, cfgBool("quotaWatch"));
+  let thinkingBurnAlertEnv;
+  if (parseEnvBool(env?.AGY_DART_DISABLE_THINKING_BURN_ALERT) === true) {
+    thinkingBurnAlertEnv = false;
+  } else {
+    thinkingBurnAlertEnv =
+      parseEnvBool(env?.AGY_DART_THINKING_BURN_ALERT) ??
+      parseDisableEnvFlag(env?.AGY_DART_DISABLE_THINKING_BURN_ALERT);
+  }
+  pick("thinkingBurnAlert", thinkingBurnAlertEnv, cfgBool("thinkingBurnAlert"));
+  pick(
+    "thinkingBurnMinTokens",
+    clampInt(parsePositiveInt(env?.AGY_DART_THINKING_BURN_MIN_TOKENS), 1000, 1000000),
+    clampInt(parsePositiveInt(cfg.thinkingBurnMinTokens), 1000, 1000000)
+  );
+  pick(
+    "thinkingBurnMinCostSharePct",
+    clampInt(parsePositiveInt(env?.AGY_DART_THINKING_BURN_MIN_COST_SHARE_PCT), 1, 100),
+    clampInt(parsePositiveInt(cfg.thinkingBurnMinCostSharePct), 1, 100)
+  );
+  let postCompactAutoInjectEnv;
+  if (parseEnvBool(env?.AGY_DART_DISABLE_POST_COMPACT_AUTO_INJECT) === true) {
+    postCompactAutoInjectEnv = false;
+  } else {
+    postCompactAutoInjectEnv =
+      parseEnvBool(env?.AGY_DART_POST_COMPACT_AUTO_INJECT) ??
+      parseDisableEnvFlag(env?.AGY_DART_DISABLE_POST_COMPACT_AUTO_INJECT);
+  }
+  pick("postCompactAutoInject", postCompactAutoInjectEnv, cfgBool("postCompactAutoInject"));
+  pick(
+    "postCompactAnchorMaxBytes",
+    clampInt(parsePositiveInt(env?.AGY_DART_POST_COMPACT_ANCHOR_MAX_BYTES), 400, 3000),
+    clampInt(parsePositiveInt(cfg.postCompactAnchorMaxBytes), 400, 3000)
+  );
+  pick(
+    "highReasoningSoftCompactRatio",
+    parseRatioOrZero(env?.AGY_DART_HIGH_REASONING_SOFT_COMPACT_RATIO, 0.25, 0.75),
+    parseRatioOrZero(cfg.highReasoningSoftCompactRatio, 0.25, 0.75)
+  );
   pick("cacheTtlSec", parsePositiveNumber(env?.AGY_DART_CACHE_TTL_SEC), parsePositiveNumber(cfg.cacheTtlSec));
   pick("windowTokens", parsePositiveNumber(env?.AGY_DART_WINDOW_TOKENS), parsePositiveNumber(cfg.windowTokens));
   pick("warnTokens", parsePositiveNumber(env?.AGY_DART_WARN_TOKENS), parsePositiveNumber(cfg.warnTokens));
@@ -379,13 +776,333 @@ export function getConfigSnapshot(options = {}) {
   );
   pick("allowPrivateUrls", parseEnvBool(env?.AGY_DART_ALLOW_PRIVATE_URLS), cfgBool("allowPrivateUrls"));
 
-  return {
+  // 7. Sidecar Stall Watchdog (lease state machine, dynamic thresholds, opt-in desktop notify)
+  let watchdogEnv;
+  if (parseEnvBool(env?.AGY_DART_DISABLE_STALL_WATCHDOG) === true) {
+    watchdogEnv = false;
+  } else {
+    watchdogEnv =
+      parseEnvBool(env?.AGY_DART_STALL_WATCHDOG) ??
+      parseDisableEnvFlag(env?.AGY_DART_DISABLE_STALL_WATCHDOG);
+  }
+  pick("stallWatchdog", watchdogEnv, cfgBool("stallWatchdog"));
+  pick(
+    "watchdogPollMs",
+    clampInt(parsePositiveInt(env?.AGY_DART_WATCHDOG_POLL_MS), 1000, 60000),
+    clampInt(parsePositiveInt(cfg.watchdogPollMs), 1000, 60000)
+  );
+  pick(
+    "watchdogSuspectRatio",
+    parseRatio(env?.AGY_DART_WATCHDOG_SUSPECT_RATIO, 0.25, 0.95),
+    parseRatio(cfg.watchdogSuspectRatio, 0.25, 0.95)
+  );
+  pick(
+    "watchdogLlmLowSec",
+    clampInt(parsePositiveInt(env?.AGY_DART_WATCHDOG_LLM_LOW_SEC), 15, 3600),
+    clampInt(parsePositiveInt(cfg.watchdogLlmLowSec), 15, 3600)
+  );
+  pick(
+    "watchdogLlmHighSec",
+    clampInt(parsePositiveInt(env?.AGY_DART_WATCHDOG_LLM_HIGH_SEC), 30, 7200),
+    clampInt(parsePositiveInt(cfg.watchdogLlmHighSec), 30, 7200)
+  );
+  pick(
+    "watchdogLlmMultimodalSec",
+    clampInt(parsePositiveInt(env?.AGY_DART_WATCHDOG_LLM_MULTIMODAL_SEC), 30, 7200),
+    clampInt(parsePositiveInt(cfg.watchdogLlmMultimodalSec), 30, 7200)
+  );
+  pick(
+    "watchdogLlmReasoningSec",
+    clampInt(parsePositiveInt(env?.AGY_DART_WATCHDOG_LLM_REASONING_SEC), 30, 7200),
+    clampInt(parsePositiveInt(cfg.watchdogLlmReasoningSec), 30, 7200)
+  );
+  pick(
+    "watchdogLlmCompoundSec",
+    clampInt(parsePositiveInt(env?.AGY_DART_WATCHDOG_LLM_COMPOUND_SEC), 60, 14400),
+    clampInt(parsePositiveInt(cfg.watchdogLlmCompoundSec), 60, 14400)
+  );
+  pick(
+    "watchdogToolCmdSec",
+    clampInt(parsePositiveInt(env?.AGY_DART_WATCHDOG_TOOL_CMD_SEC), 30, 7200),
+    clampInt(parsePositiveInt(cfg.watchdogToolCmdSec), 30, 7200)
+  );
+  pick(
+    "watchdogToolFastSec",
+    clampInt(parsePositiveInt(env?.AGY_DART_WATCHDOG_TOOL_FAST_SEC), 15, 3600),
+    clampInt(parsePositiveInt(cfg.watchdogToolFastSec), 15, 3600)
+  );
+  pick(
+    "watchdogSubagentSec",
+    clampInt(parsePositiveInt(env?.AGY_DART_WATCHDOG_SUBAGENT_SEC), 60, 14400),
+    clampInt(parsePositiveInt(cfg.watchdogSubagentSec), 60, 14400)
+  );
+  pick(
+    "watchdogDesktopNotify",
+    parseEnvBool(env?.AGY_DART_WATCHDOG_DESKTOP_NOTIFY),
+    cfgBool("watchdogDesktopNotify")
+  );
+  pick(
+    "watchdogNotifyCooldownSec",
+    clampInt(parsePositiveInt(env?.AGY_DART_WATCHDOG_NOTIFY_COOLDOWN_SEC), 30, 3600),
+    clampInt(parsePositiveInt(cfg.watchdogNotifyCooldownSec), 30, 3600)
+  );
+  const idleMode = (value) => {
+    if (typeof value !== "string") return undefined;
+    const normalized = value.trim().toLowerCase();
+    return ["block", "observe", "off"].includes(normalized) ? normalized : undefined;
+  };
+  pick("idleWakeupGuard",
+    parseEnvBool(env?.AGY_DART_DISABLE_IDLE_WAKEUP_GUARD) === true ? "off" : idleMode(env?.AGY_DART_IDLE_WAKEUP_GUARD),
+    idleMode(cfg.idleWakeupGuard));
+  pick("idleWakeupDesktopNotify", parseEnvBool(env?.AGY_DART_IDLE_WAKEUP_DESKTOP_NOTIFY), cfgBool("idleWakeupDesktopNotify"));
+  pick("idleWakeupSpinCooldownSec", clampInt(parseNonNegativeInt(env?.AGY_DART_IDLE_WAKEUP_SPIN_COOLDOWN_SEC), 60, 1800),
+    clampInt(parseNonNegativeInt(cfg.idleWakeupSpinCooldownSec), 60, 1800));
+  pick("daemonAutoPromoteMinTimeoutSec", parseNonNegativeInt(env?.AGY_DART_DAEMON_AUTO_PROMOTE_MIN_TIMEOUT_SEC),
+    parseNonNegativeInt(cfg.daemonAutoPromoteMinTimeoutSec));
+  pick(
+    "ttlDesktopNotify",
+    parseEnvBool(env?.AGY_DART_TTL_DESKTOP_NOTIFY),
+    cfgBool("ttlDesktopNotify")
+  );
+  pick(
+    "ttlNotifyLeadSec",
+    clampInt(parsePositiveInt(env?.AGY_DART_TTL_NOTIFY_LEAD_SEC), 15, 300),
+    clampInt(parsePositiveInt(cfg.ttlNotifyLeadSec), 15, 300)
+  );
+  pick(
+    "ttlNotifyMinTokens",
+    clampInt(parsePositiveInt(env?.AGY_DART_TTL_NOTIFY_MIN_TOKENS), 4000, 500000),
+    clampInt(parsePositiveInt(cfg.ttlNotifyMinTokens), 4000, 500000)
+  );
+  let ttlKeepaliveEnv;
+  if (parseEnvBool(env?.AGY_DART_DISABLE_TTL_KEEPALIVE) === true) {
+    ttlKeepaliveEnv = false;
+  } else {
+    ttlKeepaliveEnv =
+      parseEnvBool(env?.AGY_DART_TTL_KEEPALIVE) ??
+      parseDisableEnvFlag(env?.AGY_DART_DISABLE_TTL_KEEPALIVE);
+  }
+  const configuredKeepaliveCount = clampInt(parseNonNegativeInt(cfg.ttlKeepaliveMaxCount), 0, 20);
+  // Existing configs can opt in with a positive count alone.
+  pick("ttlKeepalive", ttlKeepaliveEnv, cfgBool("ttlKeepalive") ?? (configuredKeepaliveCount > 0 ? true : undefined));
+  const parseKeepaliveIntervalSec = (raw) => {
+    if (raw === undefined || raw === null || typeof raw === "boolean" || typeof raw === "object") return undefined;
+    if (typeof raw === "string") {
+      const s = raw.trim().toLowerCase();
+      if (!s) return undefined;
+      if (s === "0" || s === "auto" || s === "adaptive" || s === "dynamic") return 0;
+    }
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return undefined;
+    const floored = Math.floor(n);
+    if (floored === 0) return 0;
+    if (floored < 60) return undefined;
+    return Math.min(3600, floored);
+  };
+  pick(
+    "ttlKeepaliveMaxCount",
+    clampInt(parseNonNegativeInt(env?.AGY_DART_TTL_KEEPALIVE_MAX_COUNT), 0, 20),
+    configuredKeepaliveCount
+  );
+  pick(
+    "ttlKeepaliveIntervalSec",
+    parseKeepaliveIntervalSec(env?.AGY_DART_TTL_KEEPALIVE_INTERVAL_SEC),
+    parseKeepaliveIntervalSec(cfg.ttlKeepaliveIntervalSec)
+  );
+  pick(
+    "ttlKeepaliveLeadSec",
+    clampInt(parsePositiveInt(env?.AGY_DART_TTL_KEEPALIVE_LEAD_SEC), 10, 180),
+    clampInt(parsePositiveInt(cfg.ttlKeepaliveLeadSec), 10, 180)
+  );
+  pick(
+    "ttlKeepaliveMinRemainSec",
+    clampInt(parseNonNegativeInt(env?.AGY_DART_TTL_KEEPALIVE_MIN_REMAIN_SEC), 0, 120),
+    clampInt(parseNonNegativeInt(cfg.ttlKeepaliveMinRemainSec), 0, 120)
+  );
+  pick(
+    "ttlKeepaliveMinContextPct",
+    clampInt(parseNonNegativeInt(env?.AGY_DART_TTL_KEEPALIVE_MIN_CONTEXT_PCT), 0, 100),
+    clampInt(parseNonNegativeInt(cfg.ttlKeepaliveMinContextPct), 0, 100)
+  );
+  pick(
+    "ttlKeepaliveMinTokens",
+    clampInt(parseNonNegativeInt(env?.AGY_DART_TTL_KEEPALIVE_MIN_TOKENS), 0, 500000),
+    clampInt(parseNonNegativeInt(cfg.ttlKeepaliveMinTokens), 0, 500000)
+  );
+  pick(
+    "watermarkDesktopNotify",
+    parseEnvBool(env?.AGY_DART_WATERMARK_DESKTOP_NOTIFY),
+    cfgBool("watermarkDesktopNotify")
+  );
+  pick("toolLoading", parseToolLoading(env?.AGY_DART_TOOL_LOADING), parseToolLoading(cfg.toolLoading));
+  let autoUpdateCheckEnv;
+  if (parseEnvBool(env?.AGY_DART_DISABLE_AUTO_UPDATE_CHECK) === true) {
+    autoUpdateCheckEnv = false;
+  } else {
+    autoUpdateCheckEnv =
+      parseEnvBool(env?.AGY_DART_AUTO_UPDATE_CHECK) ??
+      parseDisableEnvFlag(env?.AGY_DART_DISABLE_AUTO_UPDATE_CHECK);
+  }
+  pick("autoUpdateCheck", autoUpdateCheckEnv, cfgBool("autoUpdateCheck"));
+  let autoUpdateInstallEnv;
+  if (parseEnvBool(env?.AGY_DART_DISABLE_AUTO_UPDATE_INSTALL) === true) {
+    autoUpdateInstallEnv = false;
+  } else {
+    autoUpdateInstallEnv =
+      parseEnvBool(env?.AGY_DART_AUTO_UPDATE_INSTALL) ??
+      parseDisableEnvFlag(env?.AGY_DART_DISABLE_AUTO_UPDATE_INSTALL);
+  }
+  pick("autoUpdateInstall", autoUpdateInstallEnv, cfgBool("autoUpdateInstall"));
+  let safetyAuditEnv;
+  if (parseEnvBool(env?.AGY_DART_DISABLE_SAFETY_AUDIT) === true) {
+    safetyAuditEnv = false;
+  } else {
+    safetyAuditEnv =
+      parseEnvBool(env?.AGY_DART_SAFETY_AUDIT) ??
+      parseDisableEnvFlag(env?.AGY_DART_DISABLE_SAFETY_AUDIT);
+  }
+  pick("safetyAudit", safetyAuditEnv, cfgBool("safetyAudit"));
+  let safetyDesktopNotifyEnv;
+  if (parseEnvBool(env?.AGY_DART_DISABLE_SAFETY_DESKTOP_NOTIFY) === true) {
+    safetyDesktopNotifyEnv = false;
+  } else {
+    safetyDesktopNotifyEnv =
+      parseEnvBool(env?.AGY_DART_SAFETY_DESKTOP_NOTIFY) ??
+      parseDisableEnvFlag(env?.AGY_DART_DISABLE_SAFETY_DESKTOP_NOTIFY);
+  }
+  pick("safetyDesktopNotify", safetyDesktopNotifyEnv, cfgBool("safetyDesktopNotify"));
+  pick(
+    "safetyLogPaths",
+    parseSafetyLogPaths(env?.AGY_DART_SAFETY_LOG_PATHS),
+    parseSafetyLogPaths(cfg.safetyLogPaths)
+  );
+  pick("safetyStatePath", envStr("AGY_DART_SAFETY_STATE_PATH"), cfgStr("safetyStatePath"));
+  pick(
+    "safetyWindowHours",
+    clampInt(parsePositiveInt(env?.AGY_DART_SAFETY_WINDOW_HOURS), 1, 24),
+    clampInt(parsePositiveInt(cfg.safetyWindowHours), 1, 24)
+  );
+  pick(
+    "safetyPrecheckWarnCount",
+    clampInt(parsePositiveInt(env?.AGY_DART_SAFETY_PRECHECK_WARN), 100, 50000),
+    clampInt(parsePositiveInt(cfg.safetyPrecheckWarnCount), 100, 50000)
+  );
+  pick(
+    "safetyPrecheckLimit",
+    clampInt(parsePositiveInt(env?.AGY_DART_SAFETY_PRECHECK_LIMIT), 100, 100000),
+    clampInt(parsePositiveInt(cfg.safetyPrecheckLimit), 100, 100000)
+  );
+  pick(
+    "safetyHeavyBurstCount",
+    clampInt(parsePositiveInt(env?.AGY_DART_SAFETY_HEAVY_BURST_COUNT), 2, 100),
+    clampInt(parsePositiveInt(cfg.safetyHeavyBurstCount), 2, 100)
+  );
+  pick(
+    "safetyHeavyBurstWindowMin",
+    clampInt(parsePositiveInt(env?.AGY_DART_SAFETY_HEAVY_BURST_WINDOW_MIN), 1, 60),
+    clampInt(parsePositiveInt(cfg.safetyHeavyBurstWindowMin), 1, 60)
+  );
+  pick(
+    "safetyStickyCharThreshold",
+    clampInt(parsePositiveInt(env?.AGY_DART_SAFETY_STICKY_CHARS), 10000, 1000000),
+    clampInt(parsePositiveInt(cfg.safetyStickyCharThreshold), 10000, 1000000)
+  );
+
+  // 8. Cross-window zero-LLM Markdown Memory Bank (opt-in, default OFF)
+  let memoryBankEnv;
+  if (parseEnvBool(env?.AGY_DART_DISABLE_MEMORY_BANK) === true) {
+    memoryBankEnv = false;
+  } else {
+    memoryBankEnv =
+      parseEnvBool(env?.AGY_DART_MEMORY_BANK) ??
+      parseDisableEnvFlag(env?.AGY_DART_DISABLE_MEMORY_BANK);
+  }
+  pick("memoryBank", memoryBankEnv, cfgBool("memoryBank"));
+  pick("memoryDir", envStr("AGY_DART_MEMORY_DIR"), cfgStr("memoryDir"));
+  let memoryAutoDistillEnv;
+  if (parseEnvBool(env?.AGY_DART_DISABLE_MEMORY_AUTO_DISTILL) === true) {
+    memoryAutoDistillEnv = false;
+  } else {
+    memoryAutoDistillEnv =
+      parseEnvBool(env?.AGY_DART_MEMORY_AUTO_DISTILL) ??
+      parseDisableEnvFlag(env?.AGY_DART_DISABLE_MEMORY_AUTO_DISTILL);
+  }
+  pick("memoryAutoDistill", memoryAutoDistillEnv, cfgBool("memoryAutoDistill"));
+  pick(
+    "memoryMaxIndexLines",
+    clampInt(parsePositiveInt(env?.AGY_DART_MEMORY_MAX_INDEX_LINES), 20, 500),
+    clampInt(parsePositiveInt(cfg.memoryMaxIndexLines), 20, 500)
+  );
+  pick(
+    "memoryMaxTopicBytes",
+    clampInt(parsePositiveInt(env?.AGY_DART_MEMORY_MAX_TOPIC_BYTES), 4096, 262144),
+    clampInt(parsePositiveInt(cfg.memoryMaxTopicBytes), 4096, 262144)
+  );
+
+  // 9. Watchdog one-way remote push notifications (opt-in, default OFF)
+  let remoteNotifyEnv;
+  if (parseEnvBool(env?.AGY_DART_DISABLE_REMOTE_NOTIFY) === true) {
+    remoteNotifyEnv = false;
+  } else {
+    remoteNotifyEnv =
+      parseEnvBool(env?.AGY_DART_REMOTE_NOTIFY) ??
+      parseDisableEnvFlag(env?.AGY_DART_DISABLE_REMOTE_NOTIFY);
+  }
+  pick("remoteNotifyEnabled", remoteNotifyEnv, cfgBool("remoteNotifyEnabled"));
+  pick(
+    "remoteNotifyChannel",
+    parseRemoteNotifyChannel(env?.AGY_DART_REMOTE_NOTIFY_CHANNEL),
+    parseRemoteNotifyChannel(cfg.remoteNotifyChannel)
+  );
+  pick("remoteNotifyUrl", envStr("AGY_DART_REMOTE_NOTIFY_URL"), cfgStr("remoteNotifyUrl"));
+  pick("remoteNotifyToken", envStr("AGY_DART_REMOTE_NOTIFY_TOKEN"), cfgStr("remoteNotifyToken"));
+  pick("remoteNotifyTarget", envStr("AGY_DART_REMOTE_NOTIFY_TARGET"), cfgStr("remoteNotifyTarget"));
+  pick(
+    "remoteNotifyEvents",
+    parseRemoteNotifyEvents(env?.AGY_DART_REMOTE_NOTIFY_EVENTS),
+    parseRemoteNotifyEvents(cfg.remoteNotifyEvents)
+  );
+  pick(
+    "remoteNotifyCooldownSec",
+    clampInt(parsePositiveInt(env?.AGY_DART_REMOTE_NOTIFY_COOLDOWN_SEC), 30, 3600),
+    clampInt(parsePositiveInt(cfg.remoteNotifyCooldownSec), 30, 3600)
+  );
+  pick(
+    "remoteNotifyTimeoutMs",
+    clampInt(parsePositiveInt(env?.AGY_DART_REMOTE_NOTIFY_TIMEOUT_MS), 1000, 15000),
+    clampInt(parsePositiveInt(cfg.remoteNotifyTimeoutMs), 1000, 15000)
+  );
+  pick(
+    "popoutBrowser",
+    parsePopoutBrowser(env?.AGY_DART_POPOUT_BROWSER),
+    parsePopoutBrowser(cfg.popoutBrowser)
+  );
+  pick(
+    "popoutBrowserPath",
+    parsePopoutBrowserPath(env?.AGY_DART_POPOUT_BROWSER_PATH),
+    parsePopoutBrowserPath(cfg.popoutBrowserPath)
+  );
+  pick("uiLang", parseUiLang(env?.AGY_DART_LANG), parseUiLang(cfg.uiLang));
+
+  const snapshot = {
     configPath: loaded.path,
     fileExists: loaded.exists,
     configError: loaded.error,
     values,
     sources
   };
+  if (
+    !options.fresh &&
+    activeScopedSnapshot &&
+    activeScopedSnapshot.lazy &&
+    activeScopedSnapshot.env === env &&
+    !activeScopedSnapshot.snapshot &&
+    (!activeScopedSnapshot.configPath || activeScopedSnapshot.configPath === snapshot.configPath)
+  ) {
+    activeScopedSnapshot.configPath = snapshot.configPath;
+    activeScopedSnapshot.snapshot = snapshot;
+  }
+  return snapshot;
 }
 
 export function getEffectiveConfig(options = {}) {
@@ -408,8 +1125,12 @@ export function formatEffectiveConfigLines(snapshot = getConfigSnapshot(), extra
     "diffRead",
     "cliFilter",
     "cacheWatch",
+    "cacheWatchInlineAlerts",
+    "quotaWatch",
+    "stallWatchdog",
     "stablePrefixOnly",
     "outlineDb",
+    "toolLoading",
     "secretRedaction",
     "sensitiveFileGuard",
     "allowPrivateUrls"
@@ -442,13 +1163,58 @@ export function formatEffectiveConfigLines(snapshot = getConfigSnapshot(), extra
     .join(", ");
   lines.push(
     `  - Read guard    : mode=${values.readGuardMode} (${sources.readGuardMode}), source=${fmtKb(effSourceCutoff)} (${effSourceProv}), ` +
-      `noise=${fmtKb(values.noiseMaxReadBytes)}, review=${fmtKb(values.reviewMaxReadBytes)}, shellDump=${fmtKb(values.shellDumpMaxBytes)}` +
+      `inlineOutlineMaxBytes=${values.inlineOutlineMaxBytes}, noise=${fmtKb(values.noiseMaxReadBytes)}, review=${fmtKb(values.reviewMaxReadBytes)}, shellDump=${fmtKb(values.shellDumpMaxBytes)}` +
       (exemptSummary ? `, ${exemptSummary}` : "")
   );
+  lines.push(
+    `  - Read dedup    : enabled=${values.readDedup} (${sources.readDedup}), minBytes=${fmtKb(values.readDedupMinBytes)}, ` +
+      `maxSteps=${values.readDedupMaxSteps || "off"}, maxTurns=${values.readDedupMaxTurns || "off"}, ` +
+      `maxDeltaTokens=${values.readDedupMaxDeltaTokens || "off"}`
+  );
+  lines.push(
+    `  - Stall watchdog: enabled=${values.stallWatchdog} (${sources.stallWatchdog}), ` +
+      `llm=${values.watchdogLlmLowSec}s/${values.watchdogLlmHighSec}s/${values.watchdogLlmMultimodalSec}s, ` +
+      `reasoning=${values.watchdogLlmReasoningSec}s/${values.watchdogLlmCompoundSec}s, ` +
+      `tool=${values.watchdogToolFastSec}s/${values.watchdogToolCmdSec}s, bg=${values.watchdogSubagentSec}s, ` +
+      `desktopNotify=${values.watchdogDesktopNotify} (${sources.watchdogDesktopNotify})`
+  );
+  lines.push(`  - Host idle wake: ${values.idleWakeupGuard} (${sources.idleWakeupGuard}), cooldown=${values.idleWakeupSpinCooldownSec}s, ` +
+    `desktopNotify=${values.idleWakeupDesktopNotify}, daemon threshold=${values.daemonAutoPromoteMinTimeoutSec}s`);
+  const wmNotifyDisplay =
+    values.watermarkDesktopNotify === null ? "auto" : String(values.watermarkDesktopNotify);
+  const kaIntervalLabel = values.ttlKeepaliveIntervalSec > 0 ? `${values.ttlKeepaliveIntervalSec}s` : "auto";
+  lines.push(
+    `  - TTL alert     : desktopNotify=${values.ttlDesktopNotify} (${sources.ttlDesktopNotify}), ` +
+      `watermarkNotify=${wmNotifyDisplay} (${sources.watermarkDesktopNotify}), ` +
+      `keepalive=${values.ttlKeepalive} (${sources.ttlKeepalive}, max=${values.ttlKeepaliveMaxCount}, interval=${kaIntervalLabel}, lead=${values.ttlKeepaliveLeadSec}s, minRem=${values.ttlKeepaliveMinRemainSec}s, minCtx=${values.ttlKeepaliveMinContextPct}%), ` +
+      `lead=${values.ttlNotifyLeadSec}s, minTokens=${values.ttlNotifyMinTokens}, lang=${values.uiLang} (${sources.uiLang})`
+  );
+  lines.push(
+    `  - Thinking burn : enabled=${Boolean(values.cacheWatch && values.thinkingBurnAlert)} (flag=${values.thinkingBurnAlert} [${sources.thinkingBurnAlert}], cacheWatch=${values.cacheWatch}), ` +
+      `minTokens=${values.thinkingBurnMinTokens} (${sources.thinkingBurnMinTokens}), ` +
+      `minCostShare=${values.thinkingBurnMinCostSharePct}% (${sources.thinkingBurnMinCostSharePct})`
+  );
+  lines.push(
+    `  - Post-compact  : autoInject=${values.postCompactAutoInject} (${sources.postCompactAutoInject}), ` +
+      `anchorMaxBytes=${values.postCompactAnchorMaxBytes} (${sources.postCompactAnchorMaxBytes}), ` +
+      `highReasoningSoftRatio=${values.highReasoningSoftCompactRatio === 0 ? "off" : values.highReasoningSoftCompactRatio} (${sources.highReasoningSoftCompactRatio})`
+  );
+  lines.push(
+    `  - Memory bank   : enabled=${values.memoryBank} (${sources.memoryBank}), autoDistill=${values.memoryAutoDistill} (${sources.memoryAutoDistill}), ` +
+      `dir=${values.memoryDir || "default"} (${sources.memoryDir}), maxIndexLines=${values.memoryMaxIndexLines}, maxTopicBytes=${fmtKb(values.memoryMaxTopicBytes)}`
+  );
+  lines.push(
+    `  - Remote notify : enabled=${values.remoteNotifyEnabled} (${sources.remoteNotifyEnabled}), channel=${values.remoteNotifyChannel} (${sources.remoteNotifyChannel}), ` +
+      `cooldown=${values.remoteNotifyCooldownSec}s, timeout=${values.remoteNotifyTimeoutMs}ms, events=${Array.isArray(values.remoteNotifyEvents) ? values.remoteNotifyEvents.join(",") : ""}`
+  );
 
+  const MASKED_CONFIG_KEYS = new Set(["remoteNotifyToken", "remoteNotifyUrl", "remoteNotifyTarget"]);
   const overrides = Object.keys(sources)
     .filter((k) => sources[k] !== "default")
-    .map((k) => `${k}=${JSON.stringify(values[k])} (${sources[k]})`);
+    .map((k) => {
+      const displayVal = MASKED_CONFIG_KEYS.has(k) && values[k] ? '"[REDACTED]"' : JSON.stringify(values[k]);
+      return `${k}=${displayVal} (${sources[k]})`;
+    });
   if (overrides.length > 0) {
     lines.push(`  - Overrides     : ${overrides.join(", ")}`);
   }

@@ -5,6 +5,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { truncateUtf8Safe } from "../context/lib/stable-json.js";
+export { truncateUtf8Safe };
 
 let smartCrushJsonFn = null;
 let isJsonLikeFn = null;
@@ -27,7 +29,434 @@ const MAX_CUSTOM_MATCH_CMD_CHARS = 2048;
 const MAX_CUSTOM_FILTER_MS = 150;
 const CUSTOM_RULE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$/;
 const FAIL_ERROR_LINE_RE =
-  /(?:^|\b)(?:error|err!|fail(?:ed|ure)?|fatal|panic|exception|traceback|assertionerror|syntaxerror|typeerror|referenceerror|enoent|eacces|econnrefused|not ok|✖|✗)(?:\b|:|$)/i;
+  /(?:(?:^|\b)(?:error|err!|fail(?:ed|ure)?|fatal|panic|exception|traceback|assertionerror|syntaxerror|typeerror|referenceerror|rangeerror|enoent|eacces|econnrefused|not\s+ok|segmentation fault|segfault)(?:\b|:|$)|(?:^|\s)[✖✗](?:\s|$)|\bERR_[A-Z0-9_]{3,}\b)/i;
+const PASCAL_ERROR_CLASS_RE = /\b[A-Z][A-Za-z0-9_]*(?:Error|Exception)\b(?:\s*[:\[(]|$)/;
+const ZERO_ERROR_CLAUSE_RE =
+  /\b(?:0\s+(?:errors?|fail(?:ed|ures?)?)\b|(?:errors?|fail(?:ed|ures?)?)\s*[:=]?\s*0(?=$|\.(?=\s|$)|\s*[,;)\]\}|/(]|\s+(?:pass(?:ed)?|fail(?:ed|ures?)?|errors?|warnings?|skipped?|ignored|todo|total|ok|tests?|suites?|assertions?|duration)\b|\s*$))/gi;
+const FAILURE_EXCERPT_TIMEOUT_RE = /\btimed\s+out\b/i;
+
+export function isFailureAnchorLine(line, { includeTimeout = false } = {}) {
+  if (typeof line !== "string" || !line.trim()) return false;
+  const cleaned = line.replace(ZERO_ERROR_CLAUSE_RE, " ");
+  if (!cleaned.trim()) return false;
+  return (
+    FAIL_ERROR_LINE_RE.test(cleaned) ||
+    PASCAL_ERROR_CLASS_RE.test(cleaned) ||
+    Boolean(includeTimeout && FAILURE_EXCERPT_TIMEOUT_RE.test(cleaned))
+  );
+}
+
+const TEST_TOTAL_LINE = /^\s*(?:[#ℹ]\s*)?(?:(?:tests?|suites?|pass|fail|cancelled|skipped|todo|duration_ms)\s+\d|(?:Tests|Test Suites|test result):|\d+ passed\b|Ran \d+ tests?\b)/i;
+
+const FAILURE_EXCERPT_PASS_NOISE_RE =
+  /^\s*(?:PASS\b|---\s*PASS\b|ok(?:\s+\d+\b|\s+-)|[✓✔](?:\s|$)|-\s*\[PASS\b|##\s*\[PASS\b|\[PASS\b|\$\s+)/i;
+const FAILURE_EXCERPT_PASS_LINE_TAIL_RE = /(?:\bPASSED\b(?:\s*\[[^\]]*\])?|\.\.\.\s*ok)\s*$/i;
+const FAILURE_EXCERPT_NON_ANCHOR_RE = /^\s*#\s*Subtest\s*:/i;
+const FAILURE_EXCERPT_SUITE_START_RE = /^\s*▶(?:\s|$)/;
+const FAILURE_EXCERPT_TAP_META_NOISE_RE =
+  /^\s*(?:---|\.\.\.|duration_ms\s*:.*|type\s*:\s*['"]?(?:test|suite)['"]?|location\s*:.*|failureType\s*:.*|operator\s*:.*|stack\s*:\s*(?:[|>][+-]?\d*|[|>]\d*[+-]?)?)\s*$/i;
+const TAP_NOT_OK_RE = /^\s*not\s+ok\b/i;
+const TAP_OK_RE = /^\s*ok(?:\s+\d+\b|\s+-|\s*#\s*(?:SKIP|TODO)\b|\s*$)/i;
+const TAP_DIRECTIVE_PREFIX_RE = /^\s*(?:not\s+ok(?=\s|#)|ok(?=\s+(?:\d+\b|-(?:\s|$)|[^:=,\s])|\s*#))/i;
+const TAP_DIRECTIVE_TAG_RE = /^#\s*(?:TODO|SKIP)\b/i;
+const TAP_STRUCTURAL_BOUNDARY_RE =
+  /^(?:(?:not\s+)?ok(?:\s|#|$)|\d+\.\.\d+$|#\s*Subtest\s*:|TAP\s+version\s+\d+$|Bail\s+out!)/i;
+const TAP_YAML_BLOCK_SCALAR_RE = /^(?:[|>][+-]?\d*|[|>]\d*[+-]?)$/;
+const TAP_YAML_SKIP_KEYS = new Set(["duration_ms", "type", "location", "failuretype", "operator"]);
+const TAP_YAML_SUPPLEMENT_KEYS = new Set(["code", "name", "expected", "actual"]);
+
+export function isTapDirectiveResultLine(line) {
+  if (typeof line !== "string" || !line) return false;
+  const prefixMatch = line.match(TAP_DIRECTIVE_PREFIX_RE);
+  if (!prefixMatch) return false;
+  const rest = line.slice(prefixMatch[0].length);
+  for (let i = 0; i < rest.length; i++) {
+    if (rest[i] !== "#") continue;
+    let backslashes = 0;
+    for (let p = i - 1; p >= 0 && rest[p] === "\\"; p--) {
+      backslashes += 1;
+    }
+    if (backslashes % 2 === 1) continue; // Escaped literal `\#` in TAP description
+    if (TAP_DIRECTIVE_TAG_RE.test(rest.slice(i))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function skipTapYamlBlock(entries, resultIdx) {
+  const result = entries[resultIdx];
+  if (!result) return resultIdx;
+  const yamlStartIdx = resultIdx + 1;
+  if (yamlStartIdx >= entries.length) return resultIdx;
+  const yamlStart = entries[yamlStartIdx];
+  if (yamlStart.text !== "---" || yamlStart.indent < result.indent) {
+    return resultIdx;
+  }
+  const yamlIndent = yamlStart.indent;
+  let j = yamlStartIdx + 1;
+  while (j < entries.length) {
+    const entry = entries[j];
+    if (entry.indent < yamlIndent) {
+      return j - 1;
+    }
+    if (entry.text === "..." && entry.indent <= yamlIndent) {
+      return j;
+    }
+    if (entry.indent === yamlIndent && TAP_STRUCTURAL_BOUNDARY_RE.test(entry.text)) {
+      return j - 1;
+    }
+    j += 1;
+  }
+  return entries.length - 1;
+}
+
+function collectSkippedTapEntries(entries, raw) {
+  const skipped = new Set();
+  if (!/#\s*(?:TODO|SKIP)\b/i.test(raw)) return skipped;
+  const openSubtests = [];
+  const ranges = [];
+  for (let i = 0; i < entries.length; i++) {
+    const { text, indent } = entries[i];
+    if (FAILURE_EXCERPT_NON_ANCHOR_RE.test(text)) {
+      while (openSubtests.length && openSubtests.at(-1).indent >= indent) openSubtests.pop();
+      openSubtests.push({ indent, start: i });
+      continue;
+    }
+    if (!/^(?:not\s+)?ok(?:\s|#|$)/i.test(text)) continue;
+    while (openSubtests.length && openSubtests.at(-1).indent > indent) openSubtests.pop();
+    const start = openSubtests.at(-1)?.indent === indent ? openSubtests.pop().start : i;
+    if (!isTapDirectiveResultLine(text)) continue;
+    // Node may print every child result before the parent's trailing TODO/SKIP.
+    // Collapse contained ranges so nested suites still take linear time to mark.
+    while (ranges.length && ranges.at(-1).start >= start) ranges.pop();
+    i = skipTapYamlBlock(entries, i);
+    ranges.push({ start, end: i });
+  }
+  for (const { start, end } of ranges) {
+    for (let i = start; i <= end; i++) skipped.add(i);
+  }
+  return skipped;
+}
+
+export function stripTapDirectiveBlocks(text) {
+  if (!text || typeof text !== "string") return "";
+  const rawLines = text.split(/\r?\n/);
+  const entries = [];
+  for (const rawLine of rawLines) {
+    const leadMatch = rawLine.match(/^([ \t]*)/);
+    const indent = leadMatch ? leadMatch[1].replace(/\t/g, "  ").length : 0;
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    entries.push({ text: trimmed, raw: rawLine, indent });
+  }
+  if (entries.length === 0) return "";
+  const skipped = collectSkippedTapEntries(entries, text);
+  return entries.filter((_, i) => !skipped.has(i)).map((entry) => entry.raw).join("\n");
+}
+
+function unquoteSimpleYamlScalar(val) {
+  const s = typeof val === "string" ? val.trim() : "";
+  if (s.length >= 2 && s.startsWith("'") && s.endsWith("'")) {
+    return s.slice(1, -1).replace(/''/g, "'");
+  }
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    return s.slice(1, -1).replace(/\\"/g, '"');
+  }
+  return s;
+}
+
+function extractTapYamlDiagnosticLines(entries, anchorIdx, lineCap) {
+  const anchor = entries[anchorIdx];
+  if (!anchor || !TAP_NOT_OK_RE.test(anchor.text) || isTapDirectiveResultLine(anchor.text)) return null;
+  const yamlStartIdx = anchorIdx + 1;
+  if (yamlStartIdx >= entries.length || entries[yamlStartIdx].text !== "---") return null;
+  const yamlIndent = entries[yamlStartIdx].indent;
+  if (yamlIndent < anchor.indent) return null;
+
+  const diagLines = [];
+  const supplementLines = [];
+  const fallbackStackLines = [];
+  const otherLines = [];
+
+  for (let j = yamlStartIdx + 1; j < entries.length; j++) {
+    const entry = entries[j];
+    if (entry.indent < yamlIndent) break;
+    if (entry.text === "..." && entry.indent <= yamlIndent) break;
+    if (entry.indent === yamlIndent && TAP_STRUCTURAL_BOUNDARY_RE.test(entry.text)) break;
+    if (entry.indent !== yamlIndent) continue;
+
+    const kvMatch = entry.text.match(/^([A-Za-z0-9_.-]+)\s*:\s*(.*)$/);
+    if (!kvMatch) {
+      otherLines.push(entry.text);
+      continue;
+    }
+    const rawKey = kvMatch[1];
+    const key = rawKey.toLowerCase();
+    const val = kvMatch[2].trim();
+
+    if (TAP_YAML_BLOCK_SCALAR_RE.test(val)) {
+      const blockLines = [];
+      let k = j + 1;
+      while (k < entries.length && entries[k].indent > yamlIndent) {
+        blockLines.push(entries[k].text);
+        k += 1;
+      }
+      j = k - 1;
+      if (blockLines.length === 0) continue;
+      if (key === "error" || key === "message") {
+        diagLines.push(`${rawKey}: ${blockLines[0]}`);
+        for (let b = 1; b < blockLines.length; b++) {
+          diagLines.push(blockLines[b]);
+        }
+      } else if (TAP_YAML_SUPPLEMENT_KEYS.has(key)) {
+        supplementLines.push(`${rawKey}: ${blockLines[0]}`);
+      } else if (key === "stack") {
+        const userFrame = blockLines.find((l) => !/\(node:/.test(l)) || blockLines[0];
+        if (userFrame) fallbackStackLines.push(userFrame);
+      }
+      continue;
+    }
+
+    if (TAP_YAML_SKIP_KEYS.has(key)) {
+      continue;
+    }
+    if (key === "stack") {
+      const cleanedStack = unquoteSimpleYamlScalar(val);
+      if (cleanedStack) {
+        if (!/\(node:/.test(cleanedStack)) {
+          fallbackStackLines.unshift(cleanedStack);
+        } else {
+          fallbackStackLines.push(cleanedStack);
+        }
+      }
+      continue;
+    }
+    if (key === "error" || key === "message") {
+      const quoteChar = val.startsWith("'") ? "'" : val.startsWith('"') ? '"' : "";
+      const isClosedQuote = (seg, isFirst) => {
+        const body = isFirst ? seg.slice(1) : seg;
+        if (!body.endsWith(quoteChar)) return false;
+        if (quoteChar === "'") {
+          let trailing = 0;
+          for (let p = body.length - 1; p >= 0 && body[p] === "'"; p--) trailing += 1;
+          return trailing % 2 === 1;
+        }
+        let bs = 0;
+        for (let p = body.length - 2; p >= 0 && body[p] === "\\"; p--) bs += 1;
+        return bs % 2 === 0;
+      };
+      if (quoteChar && !isClosedQuote(val, true)) {
+        const quotedLines = [val.slice(1)];
+        let k = j + 1;
+        while (k < entries.length && entries[k].indent > yamlIndent) {
+          const seg = entries[k].text;
+          quotedLines.push(seg);
+          k += 1;
+          if (isClosedQuote(seg, false)) {
+            break;
+          }
+        }
+        j = k - 1;
+        const lastIdx = quotedLines.length - 1;
+        if (lastIdx >= 0 && quotedLines[lastIdx].endsWith(quoteChar)) {
+          quotedLines[lastIdx] = quotedLines[lastIdx].slice(0, -1);
+        }
+        const cleanedQuoted = quotedLines
+          .map((l) => (quoteChar === "'" ? l.replace(/''/g, "'") : l.replace(/\\"/g, '"')).trim())
+          .filter(Boolean);
+        if (cleanedQuoted.length > 0) {
+          diagLines.push(`${rawKey}: ${cleanedQuoted[0]}`);
+          for (let q = 1; q < cleanedQuoted.length; q++) {
+            diagLines.push(cleanedQuoted[q]);
+          }
+        }
+        continue;
+      }
+      const cleanedVal = unquoteSimpleYamlScalar(val);
+      if (cleanedVal) {
+        diagLines.push(`${rawKey}: ${cleanedVal}`);
+      }
+    } else if (TAP_YAML_SUPPLEMENT_KEYS.has(key)) {
+      if (val) {
+        supplementLines.push(`${rawKey}: ${val}`);
+      }
+    } else if (val) {
+      otherLines.push(entry.text);
+    }
+  }
+
+  const chosen = [anchor.text];
+  const pushUnique = (list) => {
+    for (const line of list) {
+      if (chosen.length >= lineCap) break;
+      if (!line || chosen.includes(line)) continue;
+      chosen.push(line);
+    }
+  };
+  pushUnique(diagLines);
+  pushUnique(supplementLines);
+  if (chosen.length === 1) {
+    pushUnique(otherLines);
+    pushUnique(fallbackStackLines);
+  }
+  return chosen;
+}
+const FAILURE_EXCERPT_CASE_HEADER_RE =
+  /^\s*(?:●|❯|▶|×|✖|---\s*FAIL\b|FAIL(?:ED)?\b|not ok\b|File\s+"|In file\b|Test\s+\S|Suite\s+\S)/i;
+const FAILURE_EXCERPT_DETAIL_ANCHOR_RE =
+  /^\s*(?:AssertionError|TypeError|SyntaxError|ReferenceError|RangeError|Error\s*:|Expected\s*:|Actual\s*:|E\s{2,})/i;
+
+export function isPassingNoiseLine(line) {
+  if (!line) return false;
+  if (isTapDirectiveResultLine(line)) return true;
+  if (TAP_NOT_OK_RE.test(line)) return false;
+  if (TAP_OK_RE.test(line)) return true;
+  return FAILURE_EXCERPT_PASS_NOISE_RE.test(line) || FAILURE_EXCERPT_PASS_LINE_TAIL_RE.test(line);
+}
+
+/**
+ * Extract a concise, bounded failure excerpt (case name, first real error, and immediate context)
+ * from failed test/build output. Reuses `isFailureAnchorLine()` (so `0 failed` / `0 errors` are
+ * ignored), skips passing-test lines (e.g. `✔ handles error cases`, `PASS ...`, `... PASSED`,
+ * `--- PASS:`, `... ok`), and returns `""` when no real error anchor exists so callers clear
+ * stale excerpts.
+ */
+export function extractFailureExcerpt(text, { maxLines = 5, maxBytes = 500 } = {}) {
+  if (!text || typeof text !== "string") return "";
+  const lineCap = Number.isFinite(Number(maxLines)) && Number(maxLines) > 0 ? Math.floor(Number(maxLines)) : 5;
+  const byteCap = Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0 ? Math.floor(Number(maxBytes)) : 500;
+  const cleanedText = stripAnsiAndProgress(text);
+  const rawLines = cleanedText.split("\n");
+  const entries = [];
+  for (const rawLine of rawLines) {
+    const cleanedRaw = rawLine.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, " ");
+    const leadMatch = cleanedRaw.match(/^([ \t]*)/);
+    const indent = leadMatch ? leadMatch[1].replace(/\t/g, "  ").length : 0;
+    let line = cleanedRaw.replace(/\t+/g, " ").trim();
+    if (typeof line.toWellFormed === "function") {
+      line = line.toWellFormed();
+    }
+    if (!line) continue;
+    if (line.startsWith("[agy-dart cli-filter:")) continue;
+    entries.push({ text: line, indent });
+  }
+  if (entries.length === 0) return "";
+  const lines = entries.map((e) => e.text);
+
+  const skippedTapIndices = collectSkippedTapEntries(entries, cleanedText);
+  let firstAnchorIdx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (skippedTapIndices.has(i)) continue;
+    if (
+      isPassingNoiseLine(line) ||
+      FAILURE_EXCERPT_NON_ANCHOR_RE.test(line) ||
+      FAILURE_EXCERPT_SUITE_START_RE.test(line)
+    ) {
+      continue;
+    }
+    if (isFailureAnchorLine(line, { includeTimeout: true })) {
+      firstAnchorIdx = i;
+      break;
+    }
+  }
+  if (firstAnchorIdx < 0) return "";
+
+  let selectedLines = extractTapYamlDiagnosticLines(entries, firstAnchorIdx, lineCap);
+  let anchorPosInSelected = 0;
+
+  if (!selectedLines) {
+    const chosenIndices = [];
+    const prevIdx = firstAnchorIdx - 1;
+    const prevLine = prevIdx >= 0 ? lines[prevIdx] : "";
+    const shouldIncludePrev =
+      prevIdx >= 0 &&
+      !skippedTapIndices.has(prevIdx) &&
+      !isPassingNoiseLine(prevLine) &&
+      !FAILURE_EXCERPT_NON_ANCHOR_RE.test(prevLine) &&
+      !FAILURE_EXCERPT_TAP_META_NOISE_RE.test(prevLine) &&
+      (FAILURE_EXCERPT_CASE_HEADER_RE.test(prevLine) ||
+        FAILURE_EXCERPT_DETAIL_ANCHOR_RE.test(lines[firstAnchorIdx]) ||
+        firstAnchorIdx === lines.length - 1);
+
+    if (shouldIncludePrev && lineCap > 1) {
+      chosenIndices.push(prevIdx);
+      anchorPosInSelected = 1;
+    }
+    chosenIndices.push(firstAnchorIdx);
+    const seenLineTexts = new Set(chosenIndices.map((idx) => lines[idx]));
+    const specSummaryCounterRe = /^ℹ\s+(?:tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\b/i;
+    for (let i = firstAnchorIdx + 1; i < lines.length && chosenIndices.length < lineCap; i++) {
+      if (skippedTapIndices.has(i)) continue;
+      if (
+        isPassingNoiseLine(lines[i]) ||
+        specSummaryCounterRe.test(lines[i]) ||
+        FAILURE_EXCERPT_NON_ANCHOR_RE.test(lines[i]) ||
+        FAILURE_EXCERPT_TAP_META_NOISE_RE.test(lines[i])
+      ) {
+        continue;
+      }
+      if (seenLineTexts.has(lines[i])) {
+        continue;
+      }
+      seenLineTexts.add(lines[i]);
+      chosenIndices.push(i);
+    }
+    selectedLines = chosenIndices.map((idx) => lines[idx]);
+  }
+
+  const clipSafe = (str, cap) => {
+    if (cap <= 0) return "";
+    if (Buffer.byteLength(str, "utf8") <= cap) return str;
+    const suffix = cap >= 24 ? "..." : "";
+    const innerCap = Math.max(0, cap - Buffer.byteLength(suffix, "utf8"));
+    let cut = truncateUtf8Safe(str, innerCap);
+    if (cut.length > 0) {
+      const lastCode = cut.charCodeAt(cut.length - 1);
+      if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+        cut = cut.slice(0, -1);
+      }
+    }
+    return suffix && cut ? `${cut}${suffix}` : cut;
+  };
+
+  const fullJoined = selectedLines.join("\n");
+  if (Buffer.byteLength(fullJoined, "utf8") <= byteCap) {
+    return fullJoined;
+  }
+
+  const out = [];
+  let usedBytes = 0;
+  const perLineSoftCap =
+    selectedLines.length > 1 ? Math.min(byteCap, Math.max(120, Math.floor(byteCap * 0.6))) : byteCap;
+
+  for (let i = 0; i < selectedLines.length; i++) {
+    const sepBytes = out.length > 0 ? 1 : 0;
+    const rem = byteCap - usedBytes - sepBytes;
+    if (rem <= 0) break;
+    const isAnchorPos = i === anchorPosInSelected;
+    const lineBudget = Math.min(rem, isAnchorPos && out.length === 0 ? Math.max(perLineSoftCap, Math.floor(byteCap * 0.7)) : perLineSoftCap);
+    const rawLine = selectedLines[i];
+    if (Buffer.byteLength(rawLine, "utf8") <= lineBudget) {
+      out.push(rawLine);
+      usedBytes += sepBytes + Buffer.byteLength(rawLine, "utf8");
+    } else if (rem >= 24 || out.length === 0) {
+      const clipped = clipSafe(rawLine, Math.min(rem, lineBudget));
+      if (!clipped) break;
+      out.push(clipped);
+      usedBytes += sepBytes + Buffer.byteLength(clipped, "utf8");
+    } else {
+      break;
+    }
+  }
+
+  let result = out.join("\n");
+  if (Buffer.byteLength(result, "utf8") > byteCap) {
+    result = clipSafe(result, byteCap);
+  }
+  return result;
+}
 
 const projectRulesCache = new Map();
 
@@ -41,40 +470,656 @@ export function resolveCdTargetCwd(baseCwd, cdPath) {
   return path.resolve(baseCwd || process.cwd(), expanded);
 }
 
-/** Truncate string strictly by UTF-8 byte length without breaking multi-byte characters */
-export function truncateUtf8Safe(text, maxBytes) {
-  if (!text) return "";
-  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
-  const sliced = Buffer.from(text, "utf8").subarray(0, Math.max(0, maxBytes)).toString("utf8");
-  return sliced.replace(/\uFFFD+$/, "");
-}
-
-/** Take strictly the last <= maxBytes UTF-8 bytes without splitting a leading multi-byte character */
+/** Take strictly the last <= maxBytes UTF-8 bytes without splitting a leading multi-byte character or stripping legitimate U+FFFD */
 export function truncateTailUtf8Safe(text, maxBytes) {
   if (!text) return "";
-  const buf = Buffer.from(text, "utf8");
-  if (buf.length <= maxBytes) return text;
-  let start = Math.max(0, buf.length - Math.max(0, maxBytes));
-  // Advance past any UTF-8 continuation bytes (10xxxxxx)
+  const limit = Number.isFinite(Number(maxBytes)) ? Math.max(0, Math.floor(Number(maxBytes))) : 0;
+  if (limit === 0) return "";
+  const str = String(text);
+  const buf = Buffer.from(str, "utf8");
+  if (buf.length <= limit) return str;
+  let start = Math.max(0, buf.length - limit);
+  // Advance past any UTF-8 continuation bytes (10xxxxxx) to land strictly on a UTF-8 lead byte
   while (start < buf.length && (buf[start] & 0xc0) === 0x80) {
     start += 1;
   }
-  return buf.subarray(start).toString("utf8").replace(/^\uFFFD+/, "");
+  let out = buf.subarray(start).toString("utf8");
+  if (out.length > 0) {
+    const firstCode = out.charCodeAt(0);
+    if (firstCode >= 0xdc00 && firstCode <= 0xdfff) {
+      out = out.slice(1);
+    }
+  }
+  return out;
+}
+
+function boundedTail(text, maxBytes, maxChars) {
+  if (maxChars <= 0) return "";
+  return truncateTailUtf8Safe(text.slice(-maxChars).replace(/^[\uDC00-\uDFFF]/, ""), maxBytes);
+}
+
+function joinUtf8Ends(text, contentBytes, contentChars, marker, headShare) {
+  const headBytes = Math.floor(contentBytes * headShare);
+  const headChars = Math.floor(contentChars * headShare);
+  const head = truncateUtf8Safe(text.slice(0, headChars).replace(/[\uD800-\uDBFF]$/, ""), headBytes).trimEnd();
+  const tail = boundedTail(text, contentBytes - headBytes, contentChars - headChars).trimStart();
+  return head + marker + tail;
 }
 
 /** Preserve both head context (~35%) and failure tail/summary (~65%) within <= maxBytes UTF-8 */
-export function truncateHeadTailUtf8Safe(text, maxBytes) {
-  if (!text) return "";
-  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
-  const marker = "\n... [middle omitted to stay <=8.8KB; tail failure/summary preserved] ...\n";
+export function truncateHeadTailUtf8Safe(
+  text, maxBytes,
+  marker = "\n... [middle omitted to stay <=8.8KB; tail failure/summary preserved] ...\n",
+  maxChars = Number.MAX_SAFE_INTEGER
+) {
+  if (!text || maxBytes <= 0 || maxChars <= 0) return "";
+  if (text.length <= maxChars && Buffer.byteLength(text, "utf8") <= maxBytes) return text;
   const markerBytes = Buffer.byteLength(marker, "utf8");
   const avail = maxBytes - markerBytes;
-  if (avail < 200) return truncateTailUtf8Safe(text, maxBytes);
-  const headBudget = Math.floor(avail * 0.35);
-  const tailBudget = avail - headBudget;
-  const head = truncateUtf8Safe(text, headBudget).replace(/\s+$/, "");
-  const tail = truncateTailUtf8Safe(text, tailBudget).replace(/^\s+/, "");
-  return `${head}${marker}${tail}`;
+  const availChars = maxChars - marker.length;
+  if (avail < 200 || availChars < 64) return boundedTail(text, maxBytes, maxChars);
+  return joinUtf8Ends(text, avail, availChars, marker, 0.35);
+}
+
+const TEMPLATE_ISO_TS_RE = /\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/g;
+const TEMPLATE_CLOCK_TS_RE = /\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b/g;
+const TEMPLATE_UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+const TEMPLATE_HEX_ADDR_RE = /\b0x[0-9a-f]+\b/gi;
+const TEMPLATE_DURATION_RE = /\b\d+(?:\.\d+)?\s*(?:ms|µs|us|ns|s)\b/gi;
+const TEMPLATE_NUMBER_RE = /\b\d+(?:\.\d+)?\b/g;
+
+function normalizeLogTemplateLine(line, isAnchor = false) {
+  if (typeof line !== "string") return "";
+  const trimmed = line.trim();
+  if (!trimmed) return "";
+  let s = trimmed
+    .replace(TEMPLATE_ISO_TS_RE, "<TS>")
+    .replace(TEMPLATE_CLOCK_TS_RE, "<TIME>")
+    .replace(TEMPLATE_UUID_RE, "<UUID>")
+    .replace(TEMPLATE_HEX_ADDR_RE, "<HEX>")
+    .replace(TEMPLATE_DURATION_RE, "<DUR>");
+  if (!isAnchor) {
+    s = s.replace(TEMPLATE_NUMBER_RE, "<NUM>");
+  }
+  return s.replace(/\s+/g, " ");
+}
+
+function isRedundantPeriodicSlice(arr, start, len) {
+  const half = Math.floor(len / 2);
+  for (let p = 1; p < len; p++) {
+    let matchesPeriod = true;
+    for (let j = p; j < len; j++) {
+      if (arr[start + j] !== arr[start + (j % p)]) {
+        matchesPeriod = false;
+        break;
+      }
+    }
+    if (!matchesPeriod) continue;
+    // Full repeat inside window (p <= len / 2), OR truncated prefix of a repeating p-line cycle
+    // whose very next line continues the exact same period.
+    if (p <= half) return true;
+    if (start + len < arr.length && arr[start + len] === arr[start + (len % p)]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Linear-time, zero-dependency log template clustering & multi-line self-repeat folding.
+ *   1. Multi-line block folding (2..10 lines, contiguous or interleaved, occurrences >= 3):
+ *      keeps first block verbatim and folds repeats into `... [similar block repeated ×N total]`.
+ *   2. Non-contiguous single-line template clustering (occurrences >= 4):
+ *      keeps first verbatim + last verbatim (if distinct) + `... [×N similar lines folded]`.
+ *   3. Protects unique failure anchor lines (`isFailureAnchorLine` first hits) and test totals (`TEST_TOTAL_LINE`).
+ *   4. Anti-bloat guard: only applies when UTF-8 byte size strictly decreases AND saves >= 128 B
+ *      (or folds >= 3 redundant items); otherwise returns the input verbatim.
+ */
+export function collapseRepetitiveLogTemplates(
+  text,
+  {
+    minBlockLines = 2,
+    maxBlockLines = 10,
+    minBlockCount = 3,
+    minLineCount = 4,
+    minSavedBytes = 128,
+    minFoldedItems = 3
+  } = {}
+) {
+  if (!text || typeof text !== "string") {
+    return {
+      folded: false,
+      text: typeof text === "string" ? text : "",
+      rawBytes: 0,
+      foldedBytes: 0,
+      savedBytes: 0,
+      blockGroupsFolded: 0,
+      lineGroupsFolded: 0,
+      foldedLines: 0
+    };
+  }
+  const normalized = text.includes("\r") ? text.replace(/\r\n/g, "\n").replace(/\r/g, "\n") : text;
+  const rawBytes = Buffer.byteLength(normalized, "utf8");
+  const rawLines = normalized.split("\n");
+  const n = rawLines.length;
+  const safeMinBlock = Math.max(2, Math.min(10, Math.floor(minBlockLines)));
+  const safeMaxBlock = Math.max(safeMinBlock, Math.min(10, Math.floor(maxBlockLines)));
+  const safeMinBlockCount = Math.max(2, Math.floor(minBlockCount));
+  const safeMinLineCount = Math.max(3, Math.floor(minLineCount));
+  const safeMinSavedBytes = Math.max(1, Math.floor(minSavedBytes));
+  const safeMinFoldedItems = Math.max(1, Math.floor(minFoldedItems));
+
+  const emptyResult = {
+    folded: false,
+    text,
+    rawBytes,
+    foldedBytes: rawBytes,
+    savedBytes: 0,
+    blockGroupsFolded: 0,
+    lineGroupsFolded: 0,
+    foldedLines: 0
+  };
+  if (n < Math.min(safeMinLineCount, safeMinBlock * safeMinBlockCount)) {
+    return emptyResult;
+  }
+
+  const isAnchor = new Uint8Array(n);
+  const isTotal = new Uint8Array(n);
+  const normLines = new Array(n);
+  const lineFreq = new Map();
+
+  for (let i = 0; i < n; i++) {
+    const raw = rawLines[i];
+    const total = TEST_TOTAL_LINE.test(raw);
+    const anchor = !total && isFailureAnchorLine(raw, { includeTimeout: true });
+    isTotal[i] = total ? 1 : 0;
+    isAnchor[i] = anchor ? 1 : 0;
+    const norm = normalizeLogTemplateLine(raw, anchor);
+    normLines[i] = norm;
+    if (norm && !total) {
+      lineFreq.set(norm, (lineFreq.get(norm) || 0) + 1);
+    }
+  }
+
+  // Pass 1: Multi-line block self-repeat folding (longest non-periodic 2..10 line blocks first)
+  const blockAction = new Uint8Array(n); // 0 = normal, 1 = kept first block, 2 = suppressed repeat
+  const blockMarkerAfter = new Map(); // endIdx -> marker string
+  let blockGroupsFolded = 0;
+  let blockSuppressedOccurrences = 0;
+  let blockSuppressedLines = 0;
+
+  for (let L = safeMaxBlock; L >= safeMinBlock; L--) {
+    const buckets = new Map(); // sig -> { starts: number[], lastEnd: number }
+    for (let i = 0; i <= n - L; i++) {
+      if (blockAction[i] !== 0) continue;
+      const headNorm = normLines[i];
+      if (!headNorm || (lineFreq.get(headNorm) || 0) < safeMinBlockCount) continue;
+      if (!normLines[i + L - 1]) continue;
+
+      let valid = true;
+      let nonEmptyCount = 0;
+      for (let j = 0; j < L; j++) {
+        const idx = i + j;
+        if (blockAction[idx] !== 0 || isTotal[idx] === 1) {
+          valid = false;
+          break;
+        }
+        if (normLines[idx]) nonEmptyCount += 1;
+      }
+      if (!valid || nonEmptyCount < 2) continue;
+      if (isRedundantPeriodicSlice(normLines, i, L)) continue;
+
+      let sig = normLines[i];
+      for (let j = 1; j < L; j++) {
+        sig += "\n" + normLines[i + j];
+      }
+      let bucket = buckets.get(sig);
+      if (!bucket) {
+        bucket = { starts: [i], lastEnd: i + L };
+        buckets.set(sig, bucket);
+      } else if (i >= bucket.lastEnd) {
+        bucket.starts.push(i);
+        bucket.lastEnd = i + L;
+      }
+    }
+
+    const winners = [];
+    for (const bucket of buckets.values()) {
+      if (bucket.starts.length >= safeMinBlockCount) {
+        winners.push(bucket.starts);
+      }
+    }
+    if (winners.length === 0) continue;
+
+    winners.sort((a, b) => b.length - a.length || a[0] - b[0]);
+
+    for (const starts of winners) {
+      const validStarts = [];
+      for (const s of starts) {
+        let free = true;
+        for (let j = 0; j < L; j++) {
+          if (blockAction[s + j] !== 0) {
+            free = false;
+            break;
+          }
+        }
+        if (free) validStarts.push(s);
+      }
+      if (validStarts.length < safeMinBlockCount) continue;
+
+      const firstStart = validStarts[0];
+      const lastStart = validStarts[validStarts.length - 1];
+      for (let j = 0; j < L; j++) {
+        blockAction[firstStart + j] = 1;
+      }
+      for (let k = 1; k < validStarts.length; k++) {
+        const st = validStarts[k];
+        for (let j = 0; j < L; j++) {
+          blockAction[st + j] = 2;
+        }
+      }
+
+      let lastDiffHint = "";
+      for (let j = 0; j < L; j++) {
+        const aLine = rawLines[firstStart + j];
+        const bLine = rawLines[lastStart + j];
+        if (aLine !== bLine) {
+          const cleanDiff = bLine.trim().replace(/\s+/g, " ");
+          lastDiffHint = cleanDiff.length > 110 ? `${cleanDiff.slice(0, 107)}...` : cleanDiff;
+          break;
+        }
+      }
+      const marker = lastDiffHint
+        ? `... [similar block repeated ×${validStarts.length} total; last: ${lastDiffHint}]`
+        : `... [similar block repeated ×${validStarts.length} total]`;
+      blockMarkerAfter.set(firstStart + L - 1, marker);
+      blockGroupsFolded += 1;
+      blockSuppressedOccurrences += validStarts.length - 1;
+      blockSuppressedLines += (validStarts.length - 1) * L;
+    }
+  }
+
+  // Materialize Pass 1 lines (preserving first-hit blocks + markers; collapsing blank holes from suppressed blocks)
+  const stage1 = [];
+  let prevSuppressed = false;
+  for (let i = 0; i < n; i++) {
+    const act = blockAction[i];
+    if (act === 2) {
+      prevSuppressed = true;
+      continue;
+    }
+    if (prevSuppressed && !rawLines[i].trim()) {
+      prevSuppressed = false;
+      continue;
+    }
+    prevSuppressed = false;
+    stage1.push({
+      raw: rawLines[i],
+      norm: normLines[i],
+      isTotal: isTotal[i] === 1,
+      isAnchor: isAnchor[i] === 1,
+      locked: act === 1
+    });
+    const marker = blockMarkerAfter.get(i);
+    if (marker) {
+      stage1.push({
+        raw: marker,
+        norm: "",
+        isTotal: false,
+        isAnchor: false,
+        locked: true
+      });
+    }
+  }
+
+  // Pass 2: Non-contiguous single-line template clustering (occurrences >= minLineCount)
+  const tplBuckets = new Map();
+  for (let i = 0; i < stage1.length; i++) {
+    const item = stage1[i];
+    if (item.locked || item.isTotal || !item.norm) continue;
+    let idxs = tplBuckets.get(item.norm);
+    if (!idxs) {
+      idxs = [i];
+      tplBuckets.set(item.norm, idxs);
+    } else {
+      idxs.push(i);
+    }
+  }
+
+  const suppressIdx = new Uint8Array(stage1.length);
+  const insertAfter = new Map();
+  const insertBefore = new Map();
+  let lineGroupsFolded = 0;
+  let singleLinesSuppressed = 0;
+
+  for (const idxs of tplBuckets.values()) {
+    if (idxs.length < safeMinLineCount) continue;
+    const firstIdx = idxs[0];
+    const lastIdx = idxs[idxs.length - 1];
+    const keepLast = stage1[lastIdx].raw !== stage1[firstIdx].raw;
+    const keptCount = keepLast ? 2 : 1;
+    const foldedInGroup = idxs.length - keptCount;
+    if (foldedInGroup <= 0) continue;
+
+    for (let k = 1; k < idxs.length; k++) {
+      const idx = idxs[k];
+      if (keepLast && idx === lastIdx) continue;
+      suppressIdx[idx] = 1;
+    }
+    const marker = `... [×${foldedInGroup} similar lines folded]`;
+    if (keepLast) {
+      if (!insertBefore.has(lastIdx)) insertBefore.set(lastIdx, []);
+      insertBefore.get(lastIdx).push(marker);
+    } else {
+      if (!insertAfter.has(firstIdx)) insertAfter.set(firstIdx, []);
+      insertAfter.get(firstIdx).push(marker);
+    }
+    lineGroupsFolded += 1;
+    singleLinesSuppressed += foldedInGroup;
+  }
+
+  const totalFoldedItems = blockSuppressedOccurrences + singleLinesSuppressed;
+  const totalFoldedLines = blockSuppressedLines + singleLinesSuppressed;
+  if (totalFoldedItems === 0) {
+    return emptyResult;
+  }
+
+  const outLines = [];
+  for (let i = 0; i < stage1.length; i++) {
+    if (suppressIdx[i] === 1) continue;
+    const pre = insertBefore.get(i);
+    if (pre) {
+      for (const m of pre) outLines.push(m);
+    }
+    outLines.push(stage1[i].raw);
+    const post = insertAfter.get(i);
+    if (post) {
+      for (const m of post) outLines.push(m);
+    }
+  }
+
+  const candidate = outLines.join("\n");
+  const foldedBytes = Buffer.byteLength(candidate, "utf8");
+  const savedBytes = rawBytes - foldedBytes;
+  const meetsGuard =
+    foldedBytes < rawBytes && (savedBytes >= safeMinSavedBytes || totalFoldedItems >= safeMinFoldedItems);
+  if (!meetsGuard) {
+    return emptyResult;
+  }
+
+  return {
+    folded: true,
+    text: candidate,
+    rawBytes,
+    foldedBytes,
+    savedBytes,
+    blockGroupsFolded,
+    lineGroupsFolded,
+    foldedLines: totalFoldedLines
+  };
+}
+
+/**
+ * Compact oversized failing command output while preserving error anchor blocks (±3 lines)
+ * hidden anywhere in the output (including the middle of 30 KB+ logs), prioritizing:
+ *   1. First root-cause error block
+ *   2. Last error block
+ *   3. Head command summary & Tail exit/test summary
+ * Strictly enforces <= maxBytes UTF-8 without splitting multi-byte characters.
+ * Returns null if no error anchors are found so callers fall back to head/tail truncation.
+ */
+export function compactFailureWithErrorAnchors(text, maxBytes) {
+  if (!text || typeof text !== "string" || !Number.isFinite(maxBytes) || maxBytes < 450) {
+    return null;
+  }
+  const normalized = text.includes("\r") ? text.replace(/\r\n/g, "\n").replace(/\r/g, "\n") : text;
+  if (Buffer.byteLength(normalized, "utf8") <= maxBytes) {
+    return normalized;
+  }
+
+  const lines = normalized.split("\n");
+  if (lines.length < 10) {
+    return null;
+  }
+
+  // 1. Locate error anchor lines (stripping zero-count clauses like "0 failed" / "0 errors" / "fail 0")
+  const anchors = [];
+  const anchorSet = new Set();
+  for (let i = 0; i < lines.length; i++) {
+    if (isFailureAnchorLine(lines[i], { includeTimeout: true })) {
+      anchors.push(i);
+      anchorSet.add(i);
+    }
+  }
+  if (anchors.length === 0) {
+    return null;
+  }
+
+  // 2. Build merged ±3 line windows around error anchors while retaining exact anchor indices per block
+  const CTX_RADIUS = 3;
+  const blocks = [];
+  for (const a of anchors) {
+    const start = Math.max(0, a - CTX_RADIUS);
+    const end = Math.min(lines.length - 1, a + CTX_RADIUS);
+    if (blocks.length > 0 && start <= blocks[blocks.length - 1].end + 1) {
+      const prev = blocks[blocks.length - 1];
+      prev.end = Math.max(prev.end, end);
+      prev.anchors.push(a);
+    } else {
+      blocks.push({ start, end, anchors: [a] });
+    }
+  }
+
+  const markerStr = (omitted) => `... [${omitted} lines omitted] ...`;
+  const CLIP_SUFFIX = " ...[clipped]";
+  const CLIP_SUFFIX_BYTES = Buffer.byteLength(CLIP_SUFFIX, "utf8");
+
+  // Map<lineIdx, { text, prio, bytes }> where smaller prio = higher retention priority
+  const chosen = new Map();
+  let usedBytes = 0;
+
+  const clipLineText = (rawLine, maxLineBytes, fromTail = false) => {
+    const cap = Math.max(16, Math.floor(maxLineBytes));
+    if (Buffer.byteLength(rawLine, "utf8") <= cap) return rawLine;
+    if (cap <= CLIP_SUFFIX_BYTES + 16) {
+      return fromTail ? truncateTailUtf8Safe(rawLine, cap) : truncateUtf8Safe(rawLine, cap);
+    }
+    const innerCap = cap - CLIP_SUFFIX_BYTES;
+    return fromTail
+      ? `...[clipped] ${truncateTailUtf8Safe(rawLine, innerCap)}`
+      : `${truncateUtf8Safe(rawLine, innerCap)}${CLIP_SUFFIX}`;
+  };
+
+  const trySelectLine = (idx, budgetCap, prio, { allowClip = false, maxLineShare = 0, fromTail = false } = {}) => {
+    if (idx < 0 || idx >= lines.length) return false;
+    if (chosen.has(idx)) {
+      const existing = chosen.get(idx);
+      if (prio < existing.prio) existing.prio = prio;
+      return true;
+    }
+    const rem = budgetCap - usedBytes;
+    if (rem < 2) return false;
+    const raw = lines[idx];
+    const rawBytes = Buffer.byteLength(raw, "utf8") + 1;
+    const effectiveLineCap =
+      allowClip && maxLineShare > 0 ? Math.min(rem - 1, Math.max(120, maxLineShare)) : rem - 1;
+    if (rawBytes <= rem && (!allowClip || maxLineShare <= 0 || rawBytes - 1 <= effectiveLineCap)) {
+      chosen.set(idx, { text: raw, prio, bytes: rawBytes });
+      usedBytes += rawBytes;
+      return true;
+    }
+    if (allowClip && effectiveLineCap >= 48) {
+      const clipped = clipLineText(raw, effectiveLineCap, fromTail);
+      const cb = Buffer.byteLength(clipped, "utf8") + 1;
+      if (cb <= rem) {
+        chosen.set(idx, { text: clipped, prio, bytes: cb });
+        usedBytes += cb;
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const addRangeWithBudget = (start, end, allocBudget, prio, fromTail = false) => {
+    if (allocBudget <= 0 || start > end) return 0;
+    const startUsed = usedBytes;
+    const cap = startUsed + allocBudget;
+    let addedAny = false;
+    const step = fromTail ? -1 : 1;
+    for (let i = fromTail ? end : start; fromTail ? i >= start : i <= end; i += step) {
+      if (chosen.has(i)) {
+        const ex = chosen.get(i);
+        if (prio < ex.prio) ex.prio = prio;
+        addedAny = true;
+        continue;
+      }
+      const rem = cap - usedBytes;
+      if (rem < 24) break;
+      const lineShare = Math.min(rem - 1, Math.max(160, Math.floor(allocBudget * 0.65)));
+      const effPrio =
+        fromTail && (anchorSet.has(i) || i === lines.length - 1) ? Math.min(prio, 2) : prio;
+      if (!trySelectLine(i, cap, effPrio, { allowClip: !addedAny || rem >= 96, maxLineShare: lineShare, fromTail })) {
+        break;
+      }
+      addedAny = true;
+    }
+    return usedBytes - startUsed;
+  };
+
+  const addErrorBlockWithBudget = (block, allocBudget, anchorPrio, ctxPrio, { fromLastAnchor = false } = {}) => {
+    if (allocBudget <= 0 || !block) return 0;
+    const startUsed = usedBytes;
+    const cap = startUsed + allocBudget;
+    const singleLineCap = Math.max(180, Math.floor(allocBudget * 0.55));
+    const orderedAnchors = fromLastAnchor ? block.anchors.slice().reverse() : block.anchors;
+
+    for (const a of orderedAnchors) {
+      if (cap - usedBytes < 32) break;
+      // Pass 1 for this anchor: anchor line itself + immediate following stack lines
+      trySelectLine(a, cap, anchorPrio, { allowClip: true, maxLineShare: singleLineCap, fromTail: false });
+      const followEnd = Math.min(block.end, a + CTX_RADIUS);
+      for (let i = a + 1; i <= followEnd; i++) {
+        if (cap - usedBytes < 32) break;
+        const p = anchorSet.has(i) ? anchorPrio : anchorPrio + 0.5;
+        trySelectLine(i, cap, p, { allowClip: true, maxLineShare: singleLineCap, fromTail: false });
+      }
+      // Pass 2 for this anchor: preceding ±3 context lines (avoids fragmented tiny omission markers)
+      const prevStart = Math.max(block.start, a - CTX_RADIUS);
+      for (let i = prevStart; i < a; i++) {
+        if (cap - usedBytes < 32) break;
+        if (chosen.has(i)) continue;
+        trySelectLine(i, cap, ctxPrio, { allowClip: false });
+      }
+    }
+    return usedBytes - startUsed;
+  };
+
+  // Reserve space for omitted-line markers (head, first error, last error, tail)
+  const BASE_MARKER_RESERVE = 200;
+  const EXTRA_BLOCK_MARKER_COST = 42;
+  const contentBudget = Math.max(220, maxBytes - BASE_MARKER_RESERVE);
+
+  // Priority A: Tail exit/test summary (last 15 lines, up to 24% of budget)
+  const tailStart = Math.max(0, lines.length - 15);
+  addRangeWithBudget(tailStart, lines.length - 1, Math.floor(contentBudget * 0.24), 3, true);
+
+  // Priority B: Head command overview (first 6 lines, up to 12% of budget)
+  const headEnd = Math.min(lines.length - 1, 5);
+  addRangeWithBudget(0, headEnd, Math.floor(contentBudget * 0.12), 5, false);
+
+  // Priority C: Error anchor blocks (first root-cause block + last error block + intermediate blocks)
+  const remAfterHeadTail = Math.max(0, contentBudget - usedBytes);
+  if (blocks.length === 1) {
+    if (blocks[0].anchors.length >= 2) {
+      const leadBudget = Math.floor(remAfterHeadTail * 0.55);
+      addErrorBlockWithBudget(blocks[0], leadBudget, 1, 4, { fromLastAnchor: false });
+      const tailAnchorBudget = Math.max(0, contentBudget - usedBytes);
+      addErrorBlockWithBudget(blocks[0], tailAnchorBudget, 2, 4, { fromLastAnchor: true });
+    } else {
+      addErrorBlockWithBudget(blocks[0], remAfterHeadTail, 1, 4, { fromLastAnchor: false });
+    }
+  } else {
+    const firstBlockBudget = Math.floor(remAfterHeadTail * 0.52);
+    addErrorBlockWithBudget(blocks[0], firstBlockBudget, 1, 4);
+
+    const lastBlock = blocks[blocks.length - 1];
+    const remBeforeLast = Math.max(0, contentBudget - usedBytes);
+    const lastBlockBudget = blocks.length === 2 ? remBeforeLast : Math.floor(remBeforeLast * 0.55);
+    addErrorBlockWithBudget(lastBlock, lastBlockBudget, 2, 4, { fromLastAnchor: true });
+
+    for (let bi = 1; bi < blocks.length - 1; bi++) {
+      const rem = contentBudget - usedBytes - EXTRA_BLOCK_MARKER_COST;
+      if (rem < 120) break;
+      const added = addErrorBlockWithBudget(
+        blocks[bi],
+        Math.min(rem, Math.floor(contentBudget * 0.25)),
+        6,
+        6.5
+      );
+      if (added > 0) {
+        usedBytes += EXTRA_BLOCK_MARKER_COST;
+      }
+    }
+  }
+
+  // Priority D: Expand tail context upward if substantial unused budget remains
+  const unusedBudget = contentBudget - usedBytes;
+  if (unusedBudget > 400) {
+    addRangeWithBudget(Math.max(0, lines.length - 60), lines.length - 1, unusedBudget, 7, true);
+  }
+
+  if (chosen.size === 0) {
+    return null;
+  }
+
+  const assembleSelected = () => {
+    const sortedIdx = Array.from(chosen.keys()).sort((a, b) => a - b);
+    const outParts = [];
+    if (sortedIdx[0] > 0) {
+      outParts.push(markerStr(sortedIdx[0]));
+    }
+    for (let k = 0; k < sortedIdx.length; k++) {
+      const idx = sortedIdx[k];
+      if (k > 0 && idx > sortedIdx[k - 1] + 1) {
+        outParts.push(markerStr(idx - sortedIdx[k - 1] - 1));
+      }
+      outParts.push(chosen.get(idx).text);
+    }
+    const lastChosen = sortedIdx[sortedIdx.length - 1];
+    if (lastChosen < lines.length - 1) {
+      outParts.push(markerStr(lines.length - 1 - lastChosen));
+    }
+    return outParts.join("\n");
+  };
+
+  let assembled = assembleSelected();
+  // Exact priority-preserving trim: drop lowest-priority lines first so middle root-cause anchors are NEVER sliced out
+  while (Buffer.byteLength(assembled, "utf8") > maxBytes && chosen.size > 1) {
+    let victimIdx = -1;
+    let worstPrio = -1;
+    let worstBytes = -1;
+    for (const [idx, entry] of chosen.entries()) {
+      if (entry.prio > worstPrio || (entry.prio === worstPrio && entry.bytes > worstBytes)) {
+        worstPrio = entry.prio;
+        worstBytes = entry.bytes;
+        victimIdx = idx;
+      }
+    }
+    if (victimIdx < 0) break;
+    chosen.delete(victimIdx);
+    assembled = assembleSelected();
+  }
+  if (Buffer.byteLength(assembled, "utf8") > maxBytes && chosen.size === 1) {
+    const [[onlyIdx, entry]] = chosen.entries();
+    const overhead = Buffer.byteLength(assembled, "utf8") - Buffer.byteLength(entry.text, "utf8");
+    const clipped = clipLineText(entry.text, Math.max(16, maxBytes - overhead), false);
+    chosen.set(onlyIdx, { ...entry, text: clipped, bytes: Buffer.byteLength(clipped, "utf8") + 1 });
+    assembled = assembleSelected();
+  }
+  if (Buffer.byteLength(assembled, "utf8") > maxBytes) {
+    assembled = truncateUtf8Safe(assembled, maxBytes);
+  }
+  return assembled;
 }
 
 /** Strip ANSI CSI/OSC sequences and collapse carriage-return progress spinner overwrites */
@@ -110,6 +1155,56 @@ function sanitizeDiagText(val, maxBytes = 80) {
   }
   clean = clean.replace(/[\x00-\x1f\x7f-\x9f]/g, " ").replace(/\s+/g, " ").trim();
   return truncateUtf8Safe(clean, maxBytes);
+}
+
+function sanitizeWindowsSystemRoot(rawRoot) {
+  if (typeof rawRoot !== "string") return "";
+  const trimmed = rawRoot.trim().replace(/[\\/]+$/, "");
+  if (!trimmed || trimmed.length > 260) return "";
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) return "";
+  if (trimmed.startsWith("\\\\") || trimmed.includes("..")) return "";
+  if (!/^[A-Za-z]:\\/.test(trimmed)) return "";
+  return trimmed;
+}
+
+/**
+ * Resolve a trusted Windows system binary under %SystemRoot% / %WINDIR% / C:\Windows,
+ * preventing CWD executable/script planting when spawning system shells or utilities.
+ */
+export function resolveWindowsSystemExecutable(
+  relPath,
+  fallbackName,
+  { env = process.env, existsSync = null } = {}
+) {
+  const roots = [];
+  const pushRoot = (r) => {
+    const clean = sanitizeWindowsSystemRoot(r);
+    if (clean && !roots.some((x) => x.toLowerCase() === clean.toLowerCase())) {
+      roots.push(clean);
+    }
+  };
+  pushRoot(env?.SystemRoot);
+  pushRoot(env?.SYSTEMROOT);
+  pushRoot(env?.WINDIR);
+  pushRoot(env?.windir);
+  pushRoot(process.env.SystemRoot);
+  pushRoot(process.env.WINDIR);
+  pushRoot("C:\\Windows");
+
+  const cleanRel = typeof relPath === "string" ? relPath.trim().replace(/^[\\/]+/, "") : "";
+  if (!cleanRel) return fallbackName;
+
+  for (const root of roots) {
+    const candidate = path.win32.join(root, cleanRel);
+    if (typeof existsSync === "function") {
+      try {
+        if (existsSync(candidate)) return candidate;
+      } catch {}
+    } else {
+      return candidate;
+    }
+  }
+  return fallbackName;
 }
 
 /**
@@ -283,6 +1378,19 @@ export function tryParseSimpleCommand(cmd) {
   return { bin: tokens[0], args: tokens.slice(1) };
 }
 
+function hasSiblingPs1Script(exePath) {
+  if (!exePath || typeof exePath !== "string") return false;
+  const dir = path.dirname(exePath);
+  const stem = path.basename(exePath, path.extname(exePath));
+  if (!dir || !stem) return false;
+  const ps1Path = path.join(dir, `${stem}.ps1`);
+  try {
+    return fs.existsSync(ps1Path) && fs.statSync(ps1Path).isFile();
+  } catch {
+    return false;
+  }
+}
+
 function hasWindowsCrossShellHazard(innerCmd, targetCwd, env = process.env) {
   if (!innerCmd || typeof innerCmd !== "string") return false;
   let hasUnquotedComma = false;
@@ -317,9 +1425,19 @@ function hasWindowsCrossShellHazard(innerCmd, targetCwd, env = process.env) {
         tokHasQuote = true;
         i++;
         while (i < len) {
-          if (innerCmd[i] === "\\" && i + 1 < len && innerCmd[i + 1] === '"' && innerCmd.indexOf('"', i + 2) !== -1) {
-            i += 2;
-            continue;
+          if (innerCmd[i] === "\\" && i + 1 < len) {
+            if (innerCmd[i + 1] === "\\" && i + 2 < len && innerCmd[i + 2] === '"') {
+              i += 3;
+              break;
+            }
+            if (innerCmd[i + 1] === '"') {
+              if (innerCmd.indexOf('"', i + 2) !== -1) {
+                i += 2;
+                continue;
+              }
+              i += 2;
+              break;
+            }
           }
           if (innerCmd[i] === '"') {
             i++;
@@ -338,12 +1456,16 @@ function hasWindowsCrossShellHazard(innerCmd, targetCwd, env = process.env) {
     }
   }
 
-  if (hasUnquotedComma || hasStandaloneDoubleDash) {
+  if (hasUnquotedComma) {
     return true;
   }
-  if (hasSingleQuotedDoubleQuote) {
+  if (hasStandaloneDoubleDash || hasSingleQuotedDoubleQuote) {
     const parsed = tryParseSimpleCommand(innerCmd);
-    if (!parsed || !resolveWindowsExeOnPath(parsed.bin, targetCwd, env)) {
+    const exePath = parsed ? resolveWindowsExeOnPath(parsed.bin, targetCwd, env) : null;
+    if (!parsed || !exePath) {
+      return true;
+    }
+    if (hasStandaloneDoubleDash && !/\.exe$/i.test(parsed.bin) && hasSiblingPs1Script(exePath)) {
       return true;
     }
   }
@@ -453,6 +1575,179 @@ export function parseGitSubcommand(cmd) {
   }
 
   return null;
+}
+
+const PKG_MANAGER_VALUE_FLAGS = new Set([
+  "--prefix",
+  "--cwd",
+  "--dir",
+  "--workspace",
+  "--filter",
+  "--loglevel"
+]);
+const PKG_MANAGER_BOOL_FLAGS = new Set([
+  "--silent",
+  "--workspaces",
+  "--ws",
+  "--workspace-root",
+  "--recursive",
+  "-r",
+  "--if-present",
+  "--no-audit",
+  "--no-fund"
+]);
+
+/**
+ * Linear O(N) tokenizer for `npm`/`pnpm`/`yarn`/`bun` invocations with safe leading options
+ * (e.g. `--prefix <dir>`, `-C <dir>`, `--cwd <dir>`, `--dir <dir>`, `--workspace <pkg>`, `--filter <pkg>`).
+ * Rejects unclosed quotes, unknown leading flags, missing option values, and shell operators before the subcommand.
+ */
+export function parsePkgManagerCommand(cmd) {
+  if (typeof cmd !== "string" || !cmd.trim()) return null;
+  const len = cmd.length;
+  let i = 0;
+
+  const readToken = () => {
+    while (i < len && /\s/.test(cmd[i])) i++;
+    if (i >= len) return null;
+    const start = i;
+    let unquoted = "";
+    let hasQuote = false;
+    while (i < len && !/\s/.test(cmd[i])) {
+      const ch = cmd[i];
+      if (ch === '"' || ch === "'") {
+        hasQuote = true;
+        const quote = ch;
+        i++;
+        let closed = false;
+        while (i < len) {
+          if (quote === "'" && cmd[i] === "'" && i + 1 < len && cmd[i + 1] === "'") {
+            unquoted += "'";
+            i += 2;
+            continue;
+          }
+          if (quote === '"' && cmd[i] === "\\" && i + 1 < len) {
+            if (cmd[i + 1] === "\\" && i + 2 < len && cmd[i + 2] === '"') {
+              unquoted += "\\";
+              i += 3;
+              closed = true;
+              break;
+            }
+            if (cmd[i + 1] === '"') {
+              if (cmd.indexOf('"', i + 2) !== -1) {
+                unquoted += '"';
+                i += 2;
+                continue;
+              }
+              unquoted += "\\";
+              i += 2;
+              closed = true;
+              break;
+            }
+          }
+          if (cmd[i] === quote) {
+            i++;
+            closed = true;
+            break;
+          }
+          unquoted += cmd[i];
+          i++;
+        }
+        if (!closed) return { invalid: true };
+      } else {
+        if (/[|;&<>`$()\r\n\0]/.test(ch)) {
+          if (i === start) return { operator: true };
+          break;
+        }
+        unquoted += ch;
+        i++;
+      }
+    }
+    return {
+      raw: cmd.slice(start, i),
+      value: unquoted,
+      hasQuote,
+      start,
+      end: i
+    };
+  };
+
+  const first = readToken();
+  if (!first || first.invalid || first.operator || first.hasQuote) return null;
+  const binMatch = /^(npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?$/i.exec(first.value);
+  if (!binMatch) return null;
+  const manager = binMatch[1].toLowerCase();
+
+  const consumeSafeLeadingOpts = (maxOpts = 16) => {
+    for (let optCount = 0; optCount <= maxOpts; optCount++) {
+      const tok = readToken();
+      if (!tok || tok.invalid || tok.operator) return null;
+      if (!tok.hasQuote && PKG_MANAGER_BOOL_FLAGS.has(tok.value)) {
+        continue;
+      }
+      if (
+        !tok.hasQuote &&
+        (PKG_MANAGER_VALUE_FLAGS.has(tok.value) ||
+          tok.value === "-C" ||
+          ((manager === "pnpm" || manager === "bun") && tok.value === "-F"))
+      ) {
+        const arg = readToken();
+        if (!arg || arg.invalid || arg.operator || !arg.value) return null;
+        continue;
+      }
+      const startsQuoted = tok.raw.startsWith('"') || tok.raw.startsWith("'");
+      if (
+        !startsQuoted &&
+        (/^--(?:prefix|cwd|dir|workspace|filter|loglevel)=.+/.test(tok.value) ||
+          /^-C.+/.test(tok.value) ||
+          ((manager === "pnpm" || manager === "bun") && /^-F.+/.test(tok.value)))
+      ) {
+        continue;
+      }
+      if (tok.hasQuote || tok.value.startsWith("-")) {
+        return null;
+      }
+      return tok;
+    }
+    return null;
+  };
+
+  let tok = consumeSafeLeadingOpts(16);
+  if (!tok) return null;
+
+  // Support `yarn [--cwd dir] workspace <pkg> [run] <script>`
+  if (manager === "yarn" && tok.value.toLowerCase() === "workspace") {
+    const pkgTok = readToken();
+    if (!pkgTok || pkgTok.invalid || pkgTok.operator || !pkgTok.value || pkgTok.value.startsWith("-")) {
+      return null;
+    }
+    tok = consumeSafeLeadingOpts(8);
+    if (!tok) return null;
+  }
+
+  const action = tok.value.toLowerCase();
+  if (action === "run" || action === "run-script") {
+    const scriptTok = consumeSafeLeadingOpts(8);
+    if (!scriptTok || !/^[a-z0-9][a-z0-9:._-]*$/i.test(scriptTok.value)) return null;
+    return {
+      manager,
+      action: "run",
+      subcommand: scriptTok.value.toLowerCase(),
+      subcommandStart: scriptTok.start,
+      subcommandEnd: scriptTok.end,
+      rest: cmd.slice(scriptTok.end)
+    };
+  }
+
+  if (!/^[a-z0-9][a-z0-9:._-]*$/i.test(tok.value)) return null;
+  return {
+    manager,
+    action,
+    subcommand: action,
+    subcommandStart: tok.start,
+    subcommandEnd: tok.end,
+    rest: cmd.slice(tok.end)
+  };
 }
 
 /**
@@ -573,32 +1868,26 @@ export function unwrapSafeCompoundCommand(commandLine) {
 const SKIP_FLAGS_RE =
   /(?:^|\s)(?:--help|-h|--version|-V|--watch|-w|--ui|--interactive|-i|--json|--porcelain(?:=\S+)?|--short|-s|--stat|--numstat|--shortstat|--name-only|--name-status|--format(?:=\S+)?|--pretty(?:=\S+)?|--reporter(?:=|\s+)json|(?:--output|-o)(?:=|\s+)(?:json|yaml|jsonpath\S*|go-template\S*)|-o(?:json|yaml))(?=\s|$)/;
 
-function compactLinesBudget(lines, maxBytes) {
-  const out = [];
-  let used = 0;
-  let omitted = 0;
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const b = Buffer.byteLength(line, "utf8") + 1;
-    if (used + b > maxBytes) {
-      omitted = lines.length - i;
-      break;
-    }
-    out.push(line);
-    used += b;
-  }
-  return { text: out.join("\n"), omitted };
-}
-
 /**
  * Defensive zero-dep ReDoS validator for user-provided project filter regexes.
  * Rejects nested quantifiers (e.g. (a+)+, ([a-z]+)*, (.*a){10}), ambiguous
  * quantified alternations (e.g. (a|aa)+), backreferences, huge bounds, and invalid syntax.
  */
-export function isSafeRegex(source) {
+export function isSafeRegex(source, flags = "i") {
   if (typeof source !== "string" || source.length === 0 || source.length > MAX_CUSTOM_REGEX_LENGTH) {
     return false;
   }
+  if (typeof flags !== "string" || !/^[dgimsuvy]*$/.test(flags)) {
+    return false;
+  }
+  const flagSet = new Set(flags);
+  if (flagSet.size !== flags.length) return false;
+  if (flagSet.has("u") && flagSet.has("v")) return false;
+  const rootIgnoreCase = flagSet.has("i");
+  const rootMultiline = flagSet.has("m");
+  const rootDotAll = flagSet.has("s");
+  const rootUnicode = flagSet.has("u") || flagSet.has("v");
+  const inUnicodeSets = flagSet.has("v");
 
   const readQuantifier = (str, pos) => {
     if (pos >= str.length) return null;
@@ -667,12 +1956,17 @@ export function isSafeRegex(source) {
     }
   };
 
-  const csAddCode = (cs, code, ignoreCase = true) => {
+  const csAddCode = (cs, code, ignoreCase = true, unicode = false) => {
     if (code >= 0 && code < 128) {
       csAddBitRaw(cs, code);
       if (ignoreCase) {
         if (code >= 65 && code <= 90) csAddBitRaw(cs, code + 32);
         else if (code >= 97 && code <= 122) csAddBitRaw(cs, code - 32);
+        if (unicode) {
+          // Under /iu & /iv, U+017F (ſ) folds with S/s and U+212A (K) folds with K/k
+          if (code === 83 || code === 115) csAddNonAsciiCode(cs, 0x017f);
+          else if (code === 75 || code === 107) csAddNonAsciiCode(cs, 0x212a);
+        }
       }
     } else if (code >= 128) {
       const ch = String.fromCodePoint(code);
@@ -681,26 +1975,54 @@ export function isSafeRegex(source) {
       } else {
         csAddNonAsciiCode(cs, code);
         if (ignoreCase) {
-          const lo = ch.toLowerCase();
           const hi = ch.toUpperCase();
-          if (lo.length === 1) {
-            const lc = lo.codePointAt(0);
-            if (lc >= 128) csAddNonAsciiCode(cs, lc);
-          }
           if (hi.length === 1) {
             const hc = hi.codePointAt(0);
-            if (hc >= 128) csAddNonAsciiCode(cs, hc);
+            if (hc >= 128) {
+              csAddNonAsciiCode(cs, hc);
+            } else if (unicode) {
+              // Under /iu & /iv, non-ASCII code points may fold to ASCII (e.g. U+017F -> 'S')
+              csAddBitRaw(cs, hc);
+              if (hc >= 65 && hc <= 90) csAddBitRaw(cs, hc + 32);
+              else if (hc >= 97 && hc <= 122) csAddBitRaw(cs, hc - 32);
+            }
+          }
+          if (unicode) {
+            const lo = ch.toLowerCase();
+            if (lo.length === 1) {
+              const lc = lo.codePointAt(0);
+              if (lc >= 128) {
+                csAddNonAsciiCode(cs, lc);
+              } else {
+                // Under /iu & /iv, non-ASCII code points may fold to ASCII (e.g. U+212A -> 'k')
+                csAddBitRaw(cs, lc);
+                if (lc >= 65 && lc <= 90) csAddBitRaw(cs, lc + 32);
+                else if (lc >= 97 && lc <= 122) csAddBitRaw(cs, lc - 32);
+              }
+            }
+          } else {
+            // Non-/u ECMA-262 /i folds via single-unit toUpperCase() (non-ASCII never folds to ASCII);
+            // also include symmetric lowercase non-ASCII partner sharing the same uppercase canonical form.
+            const lo = ch.toLowerCase();
+            if (lo.length === 1) {
+              const lc = lo.codePointAt(0);
+              if (lc >= 128 && String.fromCodePoint(lc).toUpperCase() === hi) {
+                csAddNonAsciiCode(cs, lc);
+              }
+            }
           }
         }
       }
     }
   };
 
-  const csFromCode = (code, ignoreCase = true) => {
+  const csFromCode = (code, ignoreCase = true, unicode = false) => {
     const cs = csEmpty();
-    csAddCode(cs, code, ignoreCase);
+    csAddCode(cs, code, ignoreCase, unicode);
     return cs;
   };
+
+  const csHasNonAscii = (cs) => Boolean(cs && (cs[4] || cs[5] || (cs[6] && cs[6].size > 0)));
 
   const csUnionInto = (dst, src) => {
     dst[0] = (dst[0] | src[0]) >>> 0;
@@ -769,6 +2091,12 @@ export function isSafeRegex(source) {
   const CS_DIGIT = buildRangeCs([[48, 57]], false, false);
   const CS_NON_DIGIT = [~CS_DIGIT[0] >>> 0, ~CS_DIGIT[1] >>> 0, ~CS_DIGIT[2] >>> 0, ~CS_DIGIT[3] >>> 0, true, true, null];
   const CS_WORD = buildRangeCs([[48, 57], [65, 90], [95, 95], [97, 122]], false, false);
+  const CS_WORD_IU = (() => {
+    const cs = csClone(CS_WORD);
+    csAddNonAsciiCode(cs, 0x017f);
+    csAddNonAsciiCode(cs, 0x212a);
+    return cs;
+  })();
   const CS_NON_WORD = [~CS_WORD[0] >>> 0, ~CS_WORD[1] >>> 0, ~CS_WORD[2] >>> 0, ~CS_WORD[3] >>> 0, true, true, null];
   const CS_SPACE = buildRangeCs([[9, 13], [32, 32]], true, false);
   const CS_NON_SPACE = [~CS_SPACE[0] >>> 0, ~CS_SPACE[1] >>> 0, ~CS_SPACE[2] >>> 0, ~CS_SPACE[3] >>> 0, false, true, null];
@@ -780,11 +2108,15 @@ export function isSafeRegex(source) {
     return cs;
   })();
 
-  const parseEscape = (pos, inClass, ignoreCase = true) => {
+  const parseEscape = (pos, inClass, ignoreCase = true, inUnicode = false) => {
     if (pos + 1 >= source.length) return null;
     const c = source[pos + 1];
     if (!inClass && ((c >= "1" && c <= "9") || (c === "k" && source[pos + 2] === "<"))) {
       // Numbered or named backreferences can trigger exponential backtracking
+      return null;
+    }
+    if (inUnicodeSets && inClass && c === "q") {
+      // Reject /v string-literal class escapes (\q{a|aa}) which can introduce alternation ambiguity
       return null;
     }
     if (!inClass && (c === "b" || c === "B")) {
@@ -792,29 +2124,90 @@ export function isSafeRegex(source) {
     }
     if (c === "d") return { end: pos + 2, kind: "set", cs: CS_DIGIT, coversSpace: false, coversNonSpace: false };
     if (c === "D") return { end: pos + 2, kind: "set", cs: CS_NON_DIGIT, coversSpace: true, coversNonSpace: true };
-    if (c === "w") return { end: pos + 2, kind: "set", cs: CS_WORD, coversSpace: false, coversNonSpace: false };
+    if (c === "w") {
+      return {
+        end: pos + 2,
+        kind: "set",
+        cs: ignoreCase && inUnicode ? CS_WORD_IU : CS_WORD,
+        coversSpace: false,
+        coversNonSpace: false
+      };
+    }
     if (c === "W") return { end: pos + 2, kind: "set", cs: CS_NON_WORD, coversSpace: true, coversNonSpace: true };
     if (c === "s") return { end: pos + 2, kind: "set", cs: CS_SPACE, coversSpace: true, coversNonSpace: false };
     if (c === "S") return { end: pos + 2, kind: "set", cs: CS_NON_SPACE, coversSpace: false, coversNonSpace: true };
-    if (c === "n") return { end: pos + 2, kind: "char", code: 10, cs: csFromCode(10, ignoreCase) };
-    if (c === "r") return { end: pos + 2, kind: "char", code: 13, cs: csFromCode(13, ignoreCase) };
-    if (c === "t") return { end: pos + 2, kind: "char", code: 9, cs: csFromCode(9, ignoreCase) };
-    if (c === "f") return { end: pos + 2, kind: "char", code: 12, cs: csFromCode(12, ignoreCase) };
-    if (c === "v") return { end: pos + 2, kind: "char", code: 11, cs: csFromCode(11, ignoreCase) };
-    if (inClass && c === "b") return { end: pos + 2, kind: "char", code: 8, cs: csFromCode(8, ignoreCase) };
+    if (c === "n") return { end: pos + 2, kind: "char", code: 10, cs: csFromCode(10, ignoreCase, inUnicode) };
+    if (c === "r") return { end: pos + 2, kind: "char", code: 13, cs: csFromCode(13, ignoreCase, inUnicode) };
+    if (c === "t") return { end: pos + 2, kind: "char", code: 9, cs: csFromCode(9, ignoreCase, inUnicode) };
+    if (c === "f") return { end: pos + 2, kind: "char", code: 12, cs: csFromCode(12, ignoreCase, inUnicode) };
+    if (c === "v") return { end: pos + 2, kind: "char", code: 11, cs: csFromCode(11, ignoreCase, inUnicode) };
+    if (inClass && c === "b") return { end: pos + 2, kind: "char", code: 8, cs: csFromCode(8, ignoreCase, inUnicode) };
 
     if (c === "x" && pos + 3 < source.length && /^[0-9a-fA-F]{2}$/.test(source.slice(pos + 2, pos + 4))) {
       const code = parseInt(source.slice(pos + 2, pos + 4), 16);
-      return { end: pos + 4, kind: "char", code, cs: csFromCode(code, ignoreCase) };
+      return { end: pos + 4, kind: "char", code, cs: csFromCode(code, ignoreCase, inUnicode) };
+    }
+    if (inUnicode && c === "u" && source[pos + 2] === "{") {
+      const um = /^\{([0-9a-fA-F]+)\}/.exec(source.slice(pos + 2));
+      if (!um) return null;
+      const code = parseInt(um[1], 16);
+      if (!Number.isFinite(code) || code < 0 || code > 0x10ffff) return null;
+      return {
+        end: pos + 2 + um[0].length,
+        kind: "char",
+        code,
+        cs: csFromCode(code, ignoreCase, inUnicode)
+      };
     }
     if (c === "u" && pos + 5 < source.length && /^[0-9a-fA-F]{4}$/.test(source.slice(pos + 2, pos + 6))) {
-      const code = parseInt(source.slice(pos + 2, pos + 6), 16);
-      return { end: pos + 6, kind: "char", code, cs: csFromCode(code, ignoreCase) };
+      let code = parseInt(source.slice(pos + 2, pos + 6), 16);
+      let end = pos + 6;
+      if (
+        inUnicode &&
+        code >= 0xd800 &&
+        code <= 0xdbff &&
+        pos + 11 < source.length &&
+        source[pos + 6] === "\\" &&
+        source[pos + 7] === "u" &&
+        /^[0-9a-fA-F]{4}$/.test(source.slice(pos + 8, pos + 12))
+      ) {
+        const low = parseInt(source.slice(pos + 8, pos + 12), 16);
+        if (low >= 0xdc00 && low <= 0xdfff) {
+          code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+          end = pos + 12;
+        }
+      }
+      return { end, kind: "char", code, cs: csFromCode(code, ignoreCase, inUnicode) };
+    }
+    if (inUnicode && c === "u") {
+      return null;
+    }
+    if (inUnicode && (c === "p" || c === "P")) {
+      const pm = /^\{([A-Za-z0-9_=]+)\}/.exec(source.slice(pos + 2));
+      if (!pm) return null;
+      if (inUnicodeSets) {
+        // Under /v (unicodeSets), properties of strings (e.g. \p{RGI_Emoji}, \p{Basic_Emoji})
+        // match multi-codepoint sequences that can introduce prefix ambiguity when quantified.
+        // Only single-codepoint Unicode properties are valid under /u; reject /v-only string properties.
+        try {
+          new RegExp(`\\${c}{${pm[1]}}`, "u");
+        } catch {
+          return null;
+        }
+      }
+      return {
+        end: pos + 2 + pm[0].length,
+        kind: "set",
+        cs: CS_ALL,
+        coversSpace: false,
+        coversNonSpace: false,
+        approx: true
+      };
     }
     if (c === "c") {
       if (pos + 2 < source.length && (inClass ? /[0-9A-Za-z_]/.test(source[pos + 2]) : /[A-Za-z]/.test(source[pos + 2]))) {
         const code = source.charCodeAt(pos + 2) % 32;
-        return { end: pos + 3, kind: "char", code, cs: csFromCode(code, ignoreCase) };
+        return { end: pos + 3, kind: "char", code, cs: csFromCode(code, ignoreCase, inUnicode) };
       }
       // Reject malformed/bare `\c` rather than over-approximating with CS_ALL (which collapses under `[^...]`)
       return null;
@@ -828,15 +2221,15 @@ export function isSafeRegex(source) {
         val = nextVal;
         end++;
       }
-      return { end, kind: "char", code: val, cs: csFromCode(val, ignoreCase) };
+      return { end, kind: "char", code: val, cs: csFromCode(val, ignoreCase, inUnicode) };
     }
-    // Note: custom rules compile with `/i` (no `/u`), so `\p`/`\P` are identity escapes for literal `p`/`P`
+    // Without /u or /v, `\p`/`\P` are identity escapes for literal `p`/`P`
     // and any trailing `{m,n}` is a quantifier — never swallow `\p{...}` as a non-quantified atom.
     const litCode = c.charCodeAt(0);
-    return { end: pos + 2, kind: "char", code: litCode, cs: csFromCode(litCode, ignoreCase) };
+    return { end: pos + 2, kind: "char", code: litCode, cs: csFromCode(litCode, ignoreCase, inUnicode) };
   };
 
-  const parseCharClass = (startPos, ignoreCase = true) => {
+  const parseCharClass = (startPos, ignoreCase = true, inUnicode = false) => {
     let p = startPos + 1;
     if (p >= source.length) return null;
     let negated = false;
@@ -851,10 +2244,18 @@ export function isSafeRegex(source) {
 
     const readClassItem = (idx) => {
       if (source[idx] === "\\") {
-        return parseEscape(idx, true, ignoreCase);
+        return parseEscape(idx, true, ignoreCase, inUnicode);
       }
-      const code = source.charCodeAt(idx);
-      return { end: idx + 1, kind: "char", code, cs: csFromCode(code, ignoreCase) };
+      let code = source.charCodeAt(idx);
+      let len = 1;
+      if (inUnicode && code >= 0xd800 && code <= 0xdbff && idx + 1 < source.length) {
+        const nextCode = source.charCodeAt(idx + 1);
+        if (nextCode >= 0xdc00 && nextCode <= 0xdfff) {
+          code = source.codePointAt(idx);
+          len = 2;
+        }
+      }
+      return { end: idx + len, kind: "char", code, cs: csFromCode(code, ignoreCase, inUnicode) };
     };
 
     const mergeItem = (item) => {
@@ -865,29 +2266,43 @@ export function isSafeRegex(source) {
     };
 
     while (p < source.length && source[p] !== "]") {
+      if (
+        inUnicodeSets &&
+        (source[p] === "[" ||
+          (source[p] === "&" && source[p + 1] === "&") ||
+          (source[p] === "-" && source[p + 1] === "-"))
+      ) {
+        // Conservatively reject nested /v set operations to prevent flat-class misparsing
+        return null;
+      }
       const first = readClassItem(p);
       if (!first) return null;
       p = first.end;
       if (first.kind === "char" && p < source.length && source[p] === "-" && p + 1 < source.length && source[p + 1] !== "]") {
+        if (inUnicodeSets && source[p + 1] === "-") return null;
         const second = readClassItem(p + 1);
         if (!second) return null;
         if (second.kind === "char") {
           if (second.code < first.code) return null;
           const asciiEnd = Math.min(second.code, 127);
           for (let code = first.code; code <= asciiEnd; code++) {
-            csAddCode(cs, code, ignoreCase);
+            csAddCode(cs, code, ignoreCase, inUnicode);
           }
           if (second.code >= 128) {
             cs[4] = true;
             cs[5] = true;
             cs[6] = null;
+            if (ignoreCase && inUnicode) {
+              if (first.code <= 0x017f && second.code >= 0x017f) csAddCode(cs, 0x017f, true, true);
+              if (first.code <= 0x212a && second.code >= 0x212a) csAddCode(cs, 0x212a, true, true);
+            }
           }
           p = second.end;
           continue;
         }
         // Range against shorthand (Annex B): conservatively include endpoints, '-' and shorthand
         mergeItem(first);
-        csAddCode(cs, 45, ignoreCase);
+        csAddCode(cs, 45, ignoreCase, inUnicode);
         mergeItem(second);
         p = second.end;
         continue;
@@ -1010,19 +2425,67 @@ export function isSafeRegex(source) {
     return kept;
   };
 
-  const hasAmbiguousAlternation = (branches, ignoreCase = true) => {
+  const foldAltBranch = (raw, ignoreCase = true, unicode = false) => {
+    if (!ignoreCase) return raw;
+    if (!unicode) {
+      // ECMA-262 non-/u /i Canonicalize: single-UTF16-unit toUpperCase(), never folding non-ASCII to ASCII
+      let out = "";
+      for (let idx = 0; idx < raw.length; idx++) {
+        const ch = raw[idx];
+        const code = raw.charCodeAt(idx);
+        const hi = ch.toUpperCase();
+        if (hi.length === 1 && !(code >= 128 && hi.charCodeAt(0) < 128)) {
+          out += hi;
+        } else {
+          out += ch;
+        }
+      }
+      return out;
+    }
+    // ECMA-262 /u & /v Unicode Simple CaseFolding (canonicalize via upper->lower + special ASCII folds)
+    let out = "";
+    for (const ch of raw) {
+      const cp = ch.codePointAt(0);
+      if (cp === 0x017f) {
+        out += "s";
+      } else if (cp === 0x212a) {
+        out += "k";
+      } else {
+        const hi = ch.toUpperCase();
+        const lo = ch.toLowerCase();
+        if (hi.length === 1) {
+          const hiLo = hi.toLowerCase();
+          out += hiLo.length === 1 ? hiLo : hi;
+        } else if (lo.length === 1) {
+          out += lo;
+        } else {
+          out += ch;
+        }
+      }
+    }
+    return out;
+  };
+
+  const hasAmbiguousAlternation = (branches, ignoreCase = true, unicode = false) => {
     if (branches.length < 2) return false;
     const seen = new Set();
+    const seenFirstCs = [];
     for (const raw of branches) {
-      const b = ignoreCase ? raw.toLowerCase() : raw;
-      if (!b) return true;
+      if (!raw) return true;
       // Wildcards / character classes / escapes / anchors / nested groups in quantified alternation risk exponential overlap
-      if (/[.[\\+*?{(^$]/.test(b)) return true;
+      if (/[.[\\+*?{(^$]/.test(raw)) return true;
+      const b = foldAltBranch(raw, ignoreCase, unicode);
       if (seen.has(b)) return true;
       for (const prev of seen) {
         if (prev.startsWith(b) || b.startsWith(prev)) return true;
       }
+      const firstCode = unicode ? raw.codePointAt(0) : raw.charCodeAt(0);
+      const firstCs = csFromCode(firstCode, ignoreCase, unicode);
+      for (const prevCs of seenFirstCs) {
+        if (csOverlaps(prevCs, firstCs)) return true;
+      }
       seen.add(b);
+      seenFirstCs.push(firstCs);
     }
     return false;
   };
@@ -1069,12 +2532,14 @@ export function isSafeRegex(source) {
     inMultiline = false,
     inDotAll = false,
     incomingAnchoredStart = false,
-    inIgnoreCase = true
+    inIgnoreCase = true,
+    inUnicode = false
   ) => ({
     isLookaround,
     inMultiline,
     inDotAll,
     inIgnoreCase,
+    inUnicode,
     incomingAnchoredStart,
     curAnchoredStart: incomingAnchoredStart,
     allBranchesAnchored: true,
@@ -1109,7 +2574,7 @@ export function isSafeRegex(source) {
     branchMergedPreOptionalChoices: clonePreOpt(preOptionalChoices)
   });
 
-  const stack = [makeFrame(null, false, false, false, false, true)];
+  const stack = [makeFrame(null, false, rootMultiline, rootDotAll, false, rootIgnoreCase, rootUnicode)];
 
   const consumeNonDetBits = (bits) => {
     nonDetChoiceBits += bits;
@@ -1264,7 +2729,7 @@ export function isSafeRegex(source) {
     const top = stack[stack.length - 1];
 
     if (ch === "\\") {
-      const esc = parseEscape(i, false, top.inIgnoreCase);
+      const esc = parseEscape(i, false, top.inIgnoreCase, top.inUnicode);
       if (!esc) return false;
       const q = readQuantifier(source, esc.end);
       if (q?.invalid) return false;
@@ -1277,7 +2742,7 @@ export function isSafeRegex(source) {
     }
 
     if (ch === "[") {
-      const cc = parseCharClass(i, top.inIgnoreCase);
+      const cc = parseCharClass(i, top.inIgnoreCase, top.inUnicode);
       if (!cc) return false;
       const q = readQuantifier(source, cc.end);
       if (q?.invalid) return false;
@@ -1330,7 +2795,15 @@ export function isSafeRegex(source) {
       }
       // Inherit active `top.curPrev` into lookarounds too so `\w+(?=\w+...)` cannot bypass overlap checks
       stack.push(
-        makeFrame(top.curPrev, isLookaround, childMultiline, childDotAll, top.curAnchoredStart, childIgnoreCase)
+        makeFrame(
+          top.curPrev,
+          isLookaround,
+          childMultiline,
+          childDotAll,
+          top.curAnchoredStart,
+          childIgnoreCase,
+          top.inUnicode
+        )
       );
       continue;
     }
@@ -1381,7 +2854,8 @@ export function isSafeRegex(source) {
         preOptionalChoices = frame.branchMergedPreOptionalChoices;
       }
 
-      const selfAmbiguous = frame.hasAlternation && hasAmbiguousAlternation(frame.branches, frame.inIgnoreCase);
+      const selfAmbiguous =
+        frame.hasAlternation && hasAmbiguousAlternation(frame.branches, frame.inIgnoreCase, frame.inUnicode);
       const groupHasAmbiguousAlt = frame.hasAmbiguousAlt || selfAmbiguous;
 
       let outgoingPrev = null;
@@ -1397,6 +2871,13 @@ export function isSafeRegex(source) {
       if (q && q.isRepeating) {
         if (frame.isLookaround) return false;
         if (groupHasAmbiguousAlt) return false;
+        if (
+          frame.hasAlternation &&
+          (frame.branches.some((b) => /[^\x00-\x7f]/.test(b)) || csHasNonAscii(frame.allChars))
+        ) {
+          // Conservatively reject quantified alternations containing non-ASCII characters
+          return false;
+        }
         if (frame.canMatchEmpty) return false;
         if (frame.hasQuantifier) {
           // Allow safe small bounded repeating groups with disjoint inter-iteration boundaries
@@ -1466,7 +2947,8 @@ export function isSafeRegex(source) {
             !frame.hasOptionalQuantifier &&
             !frame.usedSpaceWildcard &&
             !csIsEmpty(frame.startCs) &&
-            (!frame.hasQuantifier || safeBoundedGroup);
+            (!frame.hasQuantifier || safeBoundedGroup) &&
+            !rawPrevOverlapsCs(frame.incomingPrev, frame.startCs);
           const entryCs = canUseStartCsEntry ? frame.startCs : groupCs;
           if (!chargeVarRepeatInteraction(groupCs, parent.curAnchoredStart)) return false;
           if (prevOverlapsCs(frame.incomingPrev, entryCs)) return false;
@@ -1543,10 +3025,12 @@ export function isSafeRegex(source) {
       const anchorQ = readQuantifier(source, i + 1);
       if (anchorQ?.invalid || (anchorQ && anchorQ.isRepeating)) return false;
       if (stack.length > 1) top.curBranch += ch;
-      // Only reset overlap tracking when NOT in inline multiline mode (?m:...), where ^/$ match every newline
-      if (!top.inMultiline) {
+      // Only reset overlap tracking when NOT in multiline mode (where ^/$ match every newline)
+      // and NOT inside a lookaround (where ^/$ do not stop outer variable repeats from re-running lookarounds).
+      const insideLookaround = top.isLookaround || stack.some((f) => f.isLookaround);
+      if (!top.inMultiline && !insideLookaround) {
         top.curPrev = null;
-        if (ch === "^" && top.curEmpty && !top.isLookaround) {
+        if (ch === "^" && top.curEmpty) {
           top.curAnchoredStart = true;
         }
       }
@@ -1554,24 +3038,35 @@ export function isSafeRegex(source) {
       continue;
     }
 
-    if (stack.length > 1) {
-      top.curBranch += ch;
+    let litCode = ch.charCodeAt(0);
+    let litLen = 1;
+    if (top.inUnicode && litCode >= 0xd800 && litCode <= 0xdbff && i + 1 < source.length) {
+      const nextCode = source.charCodeAt(i + 1);
+      if (nextCode >= 0xdc00 && nextCode <= 0xdfff) {
+        litCode = source.codePointAt(i);
+        litLen = 2;
+      }
     }
-    const litQ = readQuantifier(source, i + 1);
+    if (stack.length > 1) {
+      top.curBranch += source.slice(i, i + litLen);
+    }
+    const litQ = readQuantifier(source, i + litLen);
     if (litQ?.invalid) return false;
-    if (!consumeAtom(csFromCode(ch.charCodeAt(0), top.inIgnoreCase), litQ, false)) return false;
+    if (!consumeAtom(csFromCode(litCode, top.inIgnoreCase, top.inUnicode), litQ, false)) return false;
     if (litQ) {
       if (stack.length > 1) {
-        top.curBranch += source.slice(i + 1, litQ.end);
+        top.curBranch += source.slice(i + litLen, litQ.end);
       }
       i = litQ.end - 1;
+    } else if (litLen === 2) {
+      i += 1;
     }
   }
 
   if (stack.length !== 1) return false;
 
   try {
-    new RegExp(source, "i");
+    new RegExp(source, flags);
     return true;
   } catch {
     return false;
@@ -1673,6 +3168,11 @@ function filterGitDiff(combined, exitCode, ctx = {}) {
 
   for (let idx = 0; idx < lines.length; idx++) {
     const line = lines[idx];
+    // Git can warn about line endings or a missing object even on a successful diff.
+    if ((!isWordDiffCmd || !inHunk) && /^(?:warning|error|fatal):/i.test(line)) {
+      entries.push({ text: line, kind: "meta" });
+      continue;
+    }
     const fromMatch = /^From ([0-9a-f]{40})\s/.exec(line);
     if (fromMatch) {
       inHunk = false;
@@ -1781,6 +3281,7 @@ function filterGitDiff(combined, exitCode, ctx = {}) {
   const headerBytes = Buffer.byteLength(summaryHeader, "utf8");
   const hunkBudget = Math.max(800, effectiveMaxBytes - headerBytes - 180);
   const ctxHint = ctx?.sourceId ? `ctx_search(sourceId:"${ctx.sourceId}")` : "ctx_search";
+  const omitted = `\n... [middle diff lines omitted; narrow with 'git diff -- <file>' or ${ctxHint}] ...\n`;
 
   // Stage 1: Lossless within budget (100% of context lines preserved)
   const allLines = entries.map((e) => e.text);
@@ -1791,13 +3292,8 @@ function filterGitDiff(combined, exitCode, ctx = {}) {
 
   // Stage 2: Over budget + explicit context flag (-U/--unified/-W/--word-diff) -> preserve context, cap to budget
   if (hasExplicitContextFlag) {
-    const { text: hunkText, omitted } = compactLinesBudget(allLines, hunkBudget);
     if (Array.isArray(ctx?.notes)) ctx.notes.push("context-preserved, capped");
-    const tail =
-      omitted > 0
-        ? `\n... [+${omitted} diff lines omitted; narrow with 'git diff -- <file>' or ${ctxHint}]`
-        : "";
-    return `${summaryHeader}${hunkText}${tail}`;
+    return summaryHeader + truncateHeadTailUtf8Safe(allText, hunkBudget, omitted);
   }
 
   // Stage 3a: Ordinary over-budget diff -> keep 1 line of context before/after every changed line
@@ -1825,31 +3321,25 @@ function filterGitDiff(combined, exitCode, ctx = {}) {
 
   // Stage 3b: Still over budget -> compact +/- hunks only
   const compactLines = entries.filter((e) => e.kind !== "context").map((e) => e.text);
-  const { text: hunkText, omitted } = compactLinesBudget(compactLines, hunkBudget);
   if (Array.isArray(ctx?.notes)) ctx.notes.push("context compacted");
-  const tail =
-    omitted > 0
-      ? `\n... [+${omitted} diff lines omitted; narrow with 'git diff -- <file>' or ${ctxHint}]`
-      : "";
-  return `${summaryHeader}${hunkText}${tail}`;
+  return summaryHeader + truncateHeadTailUtf8Safe(compactLines.join("\n"), hunkBudget, omitted);
 }
 
 /** Rule 3: git log */
-function filterGitLog(combined, exitCode) {
+function filterGitLog(combined, exitCode, ctx) {
   if (exitCode !== 0) return combined;
+  if (Buffer.byteLength(combined, "utf8") <= ctx.inputBudget) return combined;
   const lines = combined.split("\n").map((l) => l.trimEnd()).filter(Boolean);
-  if (lines.length <= 40 && Buffer.byteLength(combined, "utf8") <= 3500) {
-    return lines.join("\n");
-  }
   // Compact full multi-line commit blocks into concise single-line entries when default format was used
   const commits = [];
+  let commitIndex = -1;
   let curHash = "";
   let curAuthor = "";
   let curDate = "";
   let curMsg = "";
   const flush = () => {
     if (!curHash) return;
-    commits.push(`${curHash.slice(0, 8)} ${curDate ? `[${curDate}] ` : ""}${curAuthor ? `<${curAuthor}> ` : ""}${curMsg}`.trim());
+    commits[commitIndex] = `${curHash.slice(0, 8)} ${curDate ? `[${curDate}] ` : ""}${curAuthor ? `<${curAuthor}> ` : ""}${curMsg}`.trim();
     curHash = "";
     curAuthor = "";
     curDate = "";
@@ -1857,11 +3347,19 @@ function filterGitLog(combined, exitCode) {
   };
   let sawCommitHeader = false;
   for (const line of lines) {
+    if (/^(?:warning|error|fatal):/i.test(line)) {
+      commits.push(line);
+      continue;
+    }
     const cm = /^commit\s+([0-9a-f]{7,40})/i.exec(line);
     if (cm) {
       sawCommitHeader = true;
       flush();
       curHash = cm[1];
+      // A Git diagnostic can arrive between the SHA and any metadata line.
+      // Reserve the summary's position so later warnings stay in stream order.
+      commitIndex = commits.length;
+      commits.push("");
       continue;
     }
     if (sawCommitHeader) {
@@ -1875,50 +3373,94 @@ function filterGitLog(combined, exitCode) {
     }
   }
   flush();
-  if (sawCommitHeader && commits.length > 0) {
-    const shown = commits.slice(0, 35);
-    if (commits.length > shown.length) {
-      shown.push(`... [+${commits.length - shown.length} more commits omitted]`);
+  return sawCommitHeader ? commits.join("\n") : combined;
+}
+
+// Find a run of identical lines, or lines with one consecutive numeric counter.
+// Any other value change ends the run so that the exceptional line remains visible.
+function repeatedRunEnd(lines, start) {
+  const first = lines[start];
+  const second = lines[start + 1];
+  let end = start + 1;
+  if (second === undefined) return end;
+  if (first === second) {
+    while (lines[end] === first) end++;
+    return end;
+  }
+  const left = first.split(/(\d+)/);
+  const right = second.split(/(\d+)/);
+  if (left.length !== right.length) return end;
+  const counter = left.findIndex((part, i) => part !== right[i]);
+  if (counter < 0 || counter % 2 === 0) return end;
+  const initial = Number(left[counter]);
+  if (!Number.isSafeInteger(initial)) return end;
+  const prefix = left.slice(0, counter).join("");
+  const suffix = left.slice(counter + 1).join("");
+  const width = left[counter].length;
+  while (end < lines.length) {
+    const value = String(initial + (end - start)).padStart(width, "0");
+    if (lines[end] !== prefix + value + suffix) break;
+    end++;
+  }
+  return end;
+}
+
+const PASS_REPORTER_LINE = /^\s*(?:TAP version \d+$|# Subtest: |ok \d+(?:\s+-\s|$)|[✔✓]\s+.*\([\d.]+\s*(?:ms|s)\)\s*$|--- PASS: |PASS\s+\S+\.(?:[cm]?[jt]sx?|py)\b|test \S+ \.\.\. ok$|---$|\.\.\.$|\d+\.\.\d+$)/;
+const TAP_TEST_METADATA = /^\s+(?:duration_ms:\s+[\d.]+|type:\s+['"]?(?:test|suite)['"]?)\s*$/;
+
+export function compactPassingTestOutput(text, maxBytes, maxChars = maxBytes) {
+  const fits = value => value.length <= maxChars && Buffer.byteLength(value, "utf8") <= maxBytes;
+  if (fits(text)) return text;
+  const lines = text.split(/\r?\n/).filter(line => line.trim());
+  const header = `PASS (exit 0) — ${lines.length} raw lines compacted:\n`;
+  if (!fits(header)) return truncateUtf8Safe(header.slice(0, maxChars), maxBytes);
+  const withoutReporter = lines.filter(line =>
+    !(PASS_REPORTER_LINE.test(line) || TAP_TEST_METADATA.test(line)) ||
+    /\bwarn(?:ing)?\b/i.test(line) || isFailureAnchorLine(line)
+  );
+  const diagnostics = withoutReporter.length ? withoutReporter : lines;
+  let body = diagnostics.join("\n");
+  if (fits(header + body)) return header + body;
+
+  const kept = [];
+  for (let start = 0; start < diagnostics.length;) {
+    const end = repeatedRunEnd(diagnostics, start);
+    if (end - start >= 4) {
+      kept.push(diagnostics[start], `... [${end - start - 2} repeated lines omitted] ...`, diagnostics[end - 1]);
+    } else {
+      kept.push(...diagnostics.slice(start, end));
     }
-    return shown.join("\n");
+    start = end;
   }
-  const shownLines = lines.slice(0, 45);
-  if (lines.length > shownLines.length) {
-    shownLines.push(`... [+${lines.length - shownLines.length} more lines omitted]`);
+  body = kept.join("\n");
+  if (fits(header + body)) return header + body;
+
+  // Keep warnings and the final counts visible even when unique diagnostics overflow.
+  const summaries = [];
+  const other = [];
+  for (const line of kept) {
+    if (TEST_TOTAL_LINE.test(line) || /\bwarn(?:ing)?\b/i.test(line) || isFailureAnchorLine(line)) summaries.push(line);
+    else other.push(line);
   }
-  return shownLines.join("\n");
+  const marker = "\n... [middle output omitted] ...\n";
+  const availableBytes = maxBytes - Buffer.byteLength(header, "utf8");
+  const availableChars = maxChars - header.length;
+  const otherText = other.join("\n");
+  const summary = truncateHeadTailUtf8Safe(
+    summaries.join("\n"),
+    Math.max(Math.floor(availableBytes / 2), availableBytes - Buffer.byteLength(otherText, "utf8") - (other.length ? 1 : 0)),
+    marker,
+    Math.max(Math.floor(availableChars / 2), availableChars - otherText.length - (other.length ? 1 : 0))
+  );
+  const tail = summary && other.length ? "\n" + summary : summary;
+  body = truncateHeadTailUtf8Safe(otherText, availableBytes - Buffer.byteLength(tail, "utf8"), marker, availableChars - tail.length);
+  return header + body + tail;
 }
 
 /** Rule 4: test runners (node --test, npm/pnpm/yarn test, vitest, jest, pytest, go test, cargo test) */
-function filterTestRunner(combined, exitCode) {
+function filterTestRunner(combined, exitCode, ctx) {
+  if (exitCode === 0) return compactPassingTestOutput(combined, ctx.maxBytes);
   const lines = combined.split("\n").map((l) => l.trimEnd());
-  const nonEmpty = lines.filter((l) => l.trim().length > 0);
-
-  const summaryRe =
-    /(?:^|\s)(?:tests?\s+\d+|suites?\s+\d+|pass(?:ed)?\s*[:=]?\s*\d+|fail(?:ed|ures?)?\s*[:=]?\s*\d+|skipped?\s*[:=]?\s*\d+|duration_ms|test result:|passed in \d|failed in \d|ran \d+ tests?|total:\s*\d+|Tests:\s+|Test Suites:\s+|FAIL\s+|PASS\s+|ok\s+\S+\s+\d|---\s+FAIL:|errors?\b)/i;
-
-  if (exitCode === 0) {
-    // Passing run: keep summary lines, warnings, and test count totals; collapse passing checklists
-    const kept = [];
-    for (const line of nonEmpty) {
-      if (
-        summaryRe.test(line) ||
-        /\bwarn(?:ing)?\b/i.test(line) ||
-        /^ℹ\s+(?:tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\b/i.test(line.trim())
-      ) {
-        kept.push(line);
-      }
-    }
-    if (kept.length > 0) {
-      const unique = [];
-      for (const l of kept) {
-        if (unique[unique.length - 1] !== l) unique.push(l);
-      }
-      return `PASS (exit 0) — ${nonEmpty.length} raw lines compacted:\n${unique.slice(-40).join("\n")}`;
-    }
-    // Fallback: last 20 lines
-    return `PASS (exit 0) — tail:\n${nonEmpty.slice(-20).join("\n")}`;
-  }
 
   // Failing run: strip pure passing check lines, keep all failure blocks, assertions, stacks & summary
   const passNoiseRe = /^\s*(?:✔|✓|ok\s+\d+|PASS\s+|test\s+\S+\s+\.\.\.\s+ok\s*$|---\s+PASS:|passed\b.*\[100%\]|\.\s*$)/i;
@@ -1931,24 +3473,77 @@ function filterTestRunner(combined, exitCode) {
   return collapsed || combined;
 }
 
-/** Rule 5: build / lint / typecheck */
-function filterBuildLint(combined, exitCode) {
-  const lines = combined.split("\n").map((l) => l.trimEnd()).filter((l) => l.trim().length > 0);
-  if (exitCode === 0) {
-    const important = lines.filter((l) =>
-      /(?:warn(?:ing)?|error|built in|compiled|finished|done in|0 errors|succeeded|bundle|dist\/)/i.test(l)
-    );
-    if (important.length > 0 && important.length < lines.length) {
-      return `OK (exit 0) — ${lines.length} raw lines compacted:\n${important.slice(-30).join("\n")}`;
-    }
-    return lines.slice(-25).join("\n");
+const BUILD_MILESTONE = /built in|compiled|finished|done in|succeeded|bundle|dist\//i;
+const BUILD_OMISSION = "\n... [middle build output omitted] ...\n";
+
+function isCommandDiagnostic(line) {
+  return /\b(?:warn(?:ing)?s?|deprecated|fallback|falling back|vulnerabilit(?:y|ies)|CrashLoopBackOff|OOMKilled|ImagePullBackOff|Unhealthy)\b/i.test(line) ||
+    isFailureAnchorLine(line, { includeTimeout: true });
+}
+
+// An exit-zero command can still report operational problems. Keep both ends,
+// the diagnostic's following detail, and tool-specific summaries in their original order.
+function selectCommandEvidence(text, exitCode, ctx, summaryLine) {
+  if (exitCode !== 0 || Buffer.byteLength(text, "utf8") <= ctx.inputBudget) return text;
+  const lines = text.split("\n").filter(line => line.trim());
+  const diagnostics = lines.map(isCommandDiagnostic);
+  const essential = (line, i) => i === 0 || i === lines.length - 1 || diagnostics[i] || diagnostics[i - 1];
+  const highlights = lines.filter((line, i) => essential(line, i) || summaryLine.test(line)).join("\n");
+  if (highlights === [lines[0], lines.at(-1)].join("\n")) return text;
+  if (Buffer.byteLength(highlights, "utf8") <= ctx.maxBytes) return highlights;
+  return diagnostics.includes(true) ? lines.filter(essential).join("\n") : highlights;
+}
+
+function selectPassingBuildOutput(text, maxBytes, maxChars = maxBytes) {
+  const fits = value => value.length <= maxChars && Buffer.byteLength(value, "utf8") <= maxBytes;
+  if (fits(text)) return text;
+
+  const lines = text.split("\n").filter(line => line.trim());
+  const last = lines.length - 1;
+  const lastMilestone = lines.findLastIndex(line => BUILD_MILESTONE.test(line));
+  const diagnostic = lines.map(isCommandDiagnostic);
+  const keepDetail = i => diagnostic[i] || diagnostic[i - 1];
+  const highlights = lines.filter((line, i) => keepDetail(i) || BUILD_MILESTONE.test(line) || i === last);
+  const header = `OK (exit 0) — ${lines.length} raw lines compacted:\n`;
+  const summary = header + highlights.join("\n");
+  if (highlights.length > 1 && fits(summary)) return summary;
+
+  // A flood of compiled assets must not crowd out a warning. Keep the build
+  // verdict even when stderr warnings are appended after the final stdout line.
+  if (!diagnostic.includes(true)) return lastMilestone >= 0 ? highlights.join("\n") : text;
+  const diagnostics = lines.filter((line, i) => keepDetail(i) || i === lastMilestone || i === last);
+  const body = diagnostics.join("\n");
+  return fits(header + body) ? header + body : body;
+}
+
+function fitBuildOutputEnds(text, maxBytes, maxChars = maxBytes) {
+  if (maxBytes <= 0 || maxChars <= 0) return "";
+  if (text.length <= maxChars && Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  // In a batch, a successful check may have only a single line's worth of space.
+  // Spend it on the first diagnostic and the verdict, including a visible gap.
+  const marker = Math.min(maxBytes, maxChars) >= 240 ? BUILD_OMISSION : "...";
+  if (Math.min(maxBytes, maxChars) < marker.length + 2) {
+    return truncateUtf8Safe(text.slice(0, maxChars).replace(/[\uD800-\uDBFF]$/, ""), maxBytes);
   }
+  return joinUtf8Ends(text, maxBytes - marker.length, maxChars - marker.length, marker, 0.5);
+}
+
+export function compactPassingBuildOutput(text, maxBytes, maxChars = maxBytes) {
+  const selected = selectPassingBuildOutput(text, maxBytes, maxChars);
+  return fitBuildOutputEnds(selected, maxBytes, maxChars);
+}
+
+/** Rule 5: build / lint / typecheck */
+function filterBuildLint(combined, exitCode, ctx) {
+  if (exitCode === 0) return selectPassingBuildOutput(combined, ctx.maxBytes);
+  if (Buffer.byteLength(combined, "utf8") <= ctx.inputBudget) return combined;
+  const lines = combined.split("\n").map((l) => l.trimEnd()).filter((l) => l.trim().length > 0);
 
   // On failure: deduplicate repeated lines & strip progress noise while preserving all errors + context
   const progressRe = /^\s*(?:Compiling\s+|Downloading\s+|Updating\s+|Checking\s+|Fetching\s+|transforming\s*\(|rendering chunks|computing gzip)/i;
   const kept = [];
   for (const l of lines) {
-    if (progressRe.test(l)) continue;
+    if (progressRe.test(l) && !isCommandDiagnostic(l)) continue;
     if (kept[kept.length - 1] === l) continue;
     kept.push(l);
   }
@@ -1956,30 +3551,14 @@ function filterBuildLint(combined, exitCode) {
 }
 
 /** Rule 6: package install */
-function filterPkgInstall(combined, exitCode) {
-  const lines = combined.split("\n").map((l) => l.trimEnd()).filter((l) => l.trim().length > 0);
-  if (exitCode === 0) {
-    const kept = lines.filter((l) =>
-      /(?:added|removed|changed|audited|up to date|vulnerabilit|done in|installed|successfully|resolved|packages|warn|error)/i.test(l) &&
-      !/npm warn deprecated/i.test(l) &&
-      !/looking for funding/i.test(l)
-    );
-    return kept.length > 0 ? kept.slice(-25).join("\n") : lines.slice(-15).join("\n");
-  }
-  return lines.filter((l) => !/looking for funding/i.test(l)).slice(-80).join("\n");
+function filterPkgInstall(combined, exitCode, ctx) {
+  const withoutFunding = combined.split("\n").filter(line => !/^\s*\d+ packages? (?:are|is) looking for funding\s*$/i.test(line)).join("\n");
+  return selectCommandEvidence(withoutFunding, exitCode, ctx, /added|removed|changed|audited|up to date|done in|installed|successfully|resolved|packages/i);
 }
 
 /** Rule 7: docker build */
-function filterDockerBuild(combined, exitCode) {
-  const lines = combined.split("\n").map((l) => l.trimEnd()).filter((l) => l.trim().length > 0);
-  if (exitCode === 0) {
-    const kept = lines.filter((l) =>
-      /(?:^#\d+\s+\[|naming to|exporting to image|FINISHED|ERROR|WARN|Successfully built|Successfully tagged)/i.test(l)
-    );
-    return kept.length > 0 ? kept.slice(-35).join("\n") : lines.slice(-20).join("\n");
-  }
-  // Keep error tail
-  return lines.slice(-100).join("\n");
+function filterDockerBuild(combined, exitCode, ctx) {
+  return selectCommandEvidence(combined, exitCode, ctx, /^#\d+\s+\[|naming to|exporting to image|FINISHED|Successfully built|Successfully tagged/i);
 }
 
 /** Rule 8: GitHub CLI (gh pr view/diff/checks, gh run view, gh issue view) */
@@ -1995,33 +3574,16 @@ function filterGhCli(combined, exitCode, ctx = {}) {
   if (isPrDiffCmd || startsLikeDiff) {
     return filterGitDiff(combined, exitCode, ctx);
   }
-  const lines = combined.split("\n").map((l) => l.trimEnd());
-  const nonEmpty = lines.filter((l) => l.trim().length > 0);
-  if (nonEmpty.length <= 45 && Buffer.byteLength(combined, "utf8") <= 4500) {
-    return combined.replace(/\n{3,}/g, "\n\n").trim();
-  }
   const importantRe =
     /(?:^(?:title|state|author|labels|assignees|reviewers|projects|milestone|number|url|branch|head|base|status|conclusion|workflow|job|step|checks?):|\b(?:FAIL|FAILED|ERROR|WARN|WARNING|CANCELLED|TIMED_OUT|SKIPPED|PENDING|PASS|PASSED|SUCCESS)\b|[✓✔✘×✗])/i;
-  const head = nonEmpty.slice(0, 20);
-  const tailImportant = nonEmpty.slice(20).filter((l) => importantRe.test(l));
-  const merged = [...head];
-  if (tailImportant.length > 0) {
-    const omitted = nonEmpty.length - head.length - tailImportant.length;
-    if (omitted > 0) merged.push(`... [+${omitted} body/log lines omitted]`);
-    merged.push(...tailImportant.slice(-45));
-  } else {
-    merged.push(`... [+${nonEmpty.length - head.length - 15} middle lines omitted]`, ...nonEmpty.slice(-15));
-  }
-  return merged.join("\n");
+  return selectCommandEvidence(combined, exitCode, ctx, importantRe);
 }
 
 /** Rule 9: Kubernetes CLI (kubectl logs/describe/get) */
-function filterKubectl(combined, exitCode) {
+function filterKubectl(combined, exitCode, ctx) {
+  if (Buffer.byteLength(combined, "utf8") <= ctx.inputBudget) return combined;
   const lines = combined.split("\n").map((l) => l.trimEnd());
   const nonEmpty = lines.filter((l) => l.trim().length > 0);
-  if (nonEmpty.length <= 45 && Buffer.byteLength(combined, "utf8") <= 4500) {
-    return nonEmpty.join("\n");
-  }
 
   // Collapse consecutive identical lines first
   const deduped = [];
@@ -2041,73 +3603,33 @@ function filterKubectl(combined, exitCode) {
   if (repeatCount > 0) deduped.push(`  ... [repeated ${repeatCount}x]`);
 
   if (exitCode !== 0) {
-    return deduped.slice(-100).join("\n");
+    return deduped.join("\n");
   }
 
-  const probeNoiseRe = /(?:kube-probe|GET\s+\/(?:healthz|livez|readyz|metrics)\b.*\s200\b)/i;
-  const cleaned = deduped.filter((l) => !probeNoiseRe.test(l));
-  if (cleaned.length <= 60) return cleaned.join("\n");
-
-  const anomalyRe =
-    /(?:error|err\b|warn(?:ing)?|fatal|panic|exception|fail(?:ed|ure)?|CrashLoopBackOff|OOMKilled|ImagePullBackOff|ErrImagePull|Evicted|Unhealthy|BackOff|Pending|Terminating|Events:|Conditions:|Status:|State:|Last State:|Restart Count:)/i;
-  const header = cleaned.slice(0, 15);
-  const middle = cleaned.slice(15, -20).filter((l) => anomalyRe.test(l));
-  const tail = cleaned.slice(-20);
-  const out = [...header];
-  if (middle.length > 0) {
-    out.push(`... [filtered ${cleaned.length - 35} lines -> ${middle.length} alert/status lines]`);
-    out.push(...middle.slice(-30));
-  } else {
-    out.push(`... [+${cleaned.length - 35} middle lines omitted]`);
-  }
-  out.push(...tail);
-  return out.join("\n");
+  const probeNoiseRe = /(?:kube-probe|GET\s+\/(?:healthz|livez|readyz|metrics)\b).*\s200\b/i;
+  const cleaned = deduped.filter(l => !probeNoiseRe.test(l) || isCommandDiagnostic(l));
+  return selectCommandEvidence(cleaned.join("\n"), 0, ctx, /(?:kube-probe|ErrImagePull|Evicted|BackOff|Pending|Terminating|Events:|Conditions:|Status:|State:|Restart Count:)/i);
 }
 
 /** Rule 10: Terraform (terraform plan/apply/validate) */
-function filterTerraform(combined, exitCode) {
+function filterTerraform(combined, exitCode, ctx) {
   const lines = combined.split("\n").map((l) => l.trimEnd());
   const refreshNoiseRe =
     /^\s*\S+:\s+(?:Refreshing state|Reading\.\.\.|Read complete after|Still reading|Still creating|Still modifying|Still destroying)\b/i;
 
-  const withoutRefresh = lines.filter((l) => !refreshNoiseRe.test(l));
-  if (exitCode !== 0) {
-    return withoutRefresh.join("\n").replace(/\n{3,}/g, "\n\n").trim() || combined;
-  }
-
-  const nonEmpty = withoutRefresh.filter((l) => l.trim().length > 0);
-  if (nonEmpty.length <= 50 && Buffer.byteLength(withoutRefresh.join("\n"), "utf8") <= 4500) {
-    return withoutRefresh.join("\n").replace(/\n{3,}/g, "\n\n").trim();
-  }
-
+  const withoutRefresh = lines.filter(l => !refreshNoiseRe.test(l) || isCommandDiagnostic(l)).join("\n");
   const keepRe =
     /(?:^\s*#\s+\S+\s+(?:will be|must be|has changed|is tainted)|^\s*[+\-~!]\s+(?:resource|module|data)|^Plan:|^Apply complete!|^Destroy complete!|^No changes\.|^Success!|^Outputs:|^(?:│\s*)?(?:Error|Warning):|^[╷╵])/i;
-  const kept = nonEmpty.filter((l) => keepRe.test(l));
-  if (kept.length > 0) {
-    return `Terraform OK (exit 0) — ${lines.length} raw lines compacted:\n${kept.slice(-70).join("\n")}`;
-  }
-  return nonEmpty.slice(-35).join("\n");
+  return selectCommandEvidence(withoutRefresh, exitCode, ctx, keepRe);
 }
 
 /** Rule 11: Playwright test runner */
-function filterPlaywright(combined, exitCode) {
+function filterPlaywright(combined, exitCode, ctx) {
   const lines = combined.split("\n").map((l) => l.trimEnd());
-  const nonEmpty = lines.filter((l) => l.trim().length > 0);
-
-  if (exitCode === 0) {
-    const keepRe =
-      /(?:Running\s+\d+\s+tests?|\b\d+\s+(?:passed|failed|flaky|skipped|interrupted)\b|Slow test file|\bwarn(?:ing)?\b)/i;
-    const kept = nonEmpty.filter((l) => keepRe.test(l));
-    if (kept.length > 0) {
-      return `PASS (exit 0) — ${nonEmpty.length} raw lines compacted:\n${kept.slice(-35).join("\n")}`;
-    }
-    return `PASS (exit 0) — tail:\n${nonEmpty.slice(-20).join("\n")}`;
-  }
-
-  // On failure: strip passing test lines, keep all failure blocks, locators, call logs & summary
   const passLineRe = /^\s*(?:✓|✔|ok\s+\d+)\s+\d+\s+\[[^\]]+\]/i;
-  const kept = lines.filter((l) => !passLineRe.test(l));
+  const kept = lines.filter((line) => !passLineRe.test(line));
   const collapsed = kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  if (exitCode === 0) return compactPassingTestOutput(collapsed || combined, ctx.maxBytes);
   return collapsed || combined;
 }
 
@@ -2447,7 +3969,18 @@ export const FILTER_RULES = [
     pattern: /^git(?:\.exe)?\s+diff(?:\s|$)/i,
     match(cmd) {
       const parsed = parseGitSubcommand(cmd);
-      return parsed && parsed.subcommand === "diff" ? { matched: true, skipTarget: parsed.rest } : false;
+      if (parsed?.subcommand !== "diff") return false;
+      // Git encodes old/new words only in ANSI colors here. Let it render the
+      // requested regex and pathspecs unchanged, before the filter strips ANSI.
+      if (parsed.rest.includes("--color-words")) {
+        const tokens = tryParseSimpleCommand(`diff${parsed.rest}`);
+        if (!tokens) return false;
+        for (const arg of tokens.args) {
+          if (arg === "--") break;
+          if (arg === "--color-words" || arg.startsWith("--color-words=")) return false;
+        }
+      }
+      return { matched: true, skipTarget: parsed.rest };
     },
     prepareCommand(cmd) {
       if (/(?:^|\s)--word-diff=color(?=\s|$)/i.test(cmd)) {
@@ -2490,6 +4023,13 @@ export const FILTER_RULES = [
     preserveTailOnFail: true,
     pattern:
       /^(?:(?:npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?\s+(?:run\s+)?test(?:\s|$)|node(?:\.exe)?\s+--test(?:\s|$)|(?:npx(?:\.cmd)?\s+)?(?:vitest|jest|mocha|ava)(?:\s|$)|pytest(?:\s|$)|python(?:3)?(?:\.exe)?\s+-m\s+(?:pytest|unittest)(?:\s|$)|go(?:\.exe)?\s+test(?:\s|$)|cargo(?:\.exe)?\s+test(?:\s|$)|dotnet(?:\.exe)?\s+test(?:\s|$))/i,
+    match(cmd) {
+      const pm = parsePkgManagerCommand(cmd);
+      if (pm) {
+        return pm.subcommand === "test" ? { matched: true, skipTarget: pm.rest } : false;
+      }
+      return this.pattern.test(cmd);
+    },
     filter: filterTestRunner
   },
   {
@@ -2497,6 +4037,15 @@ export const FILTER_RULES = [
     preserveTailOnFail: true,
     pattern:
       /^(?:(?:npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?\s+(?:run\s+)?(?:build|lint|typecheck|check)(?:\s|$)|(?:npx(?:\.cmd)?\s+)?(?:tsc|eslint|biome|vite\s+build|next\s+build|webpack)(?:\s|$)|ruff\s+check(?:\s|$)|mypy(?:\s|$)|flake8(?:\s|$)|cargo(?:\.exe)?\s+(?:build|check|clippy)(?:\s|$)|go(?:\.exe)?\s+(?:build|vet)(?:\s|$)|dotnet(?:\.exe)?\s+build(?:\s|$))/i,
+    match(cmd) {
+      const pm = parsePkgManagerCommand(cmd);
+      if (pm) {
+        return ["build", "lint", "typecheck", "check"].includes(pm.subcommand)
+          ? { matched: true, skipTarget: pm.rest }
+          : false;
+      }
+      return this.pattern.test(cmd);
+    },
     filter: filterBuildLint
   },
   {
@@ -2504,6 +4053,15 @@ export const FILTER_RULES = [
     preserveTailOnFail: true,
     pattern:
       /^(?:(?:npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?\s+(?:install|i|ci|add|update)(?:\s|$)|(?:pip|pip3|uv\s+pip)(?:\.exe)?\s+install(?:\s|$))/i,
+    match(cmd) {
+      const pm = parsePkgManagerCommand(cmd);
+      if (pm) {
+        return pm.action !== "run" && ["install", "i", "ci", "add", "update"].includes(pm.subcommand)
+          ? { matched: true, skipTarget: pm.rest }
+          : false;
+      }
+      return this.pattern.test(cmd);
+    },
     filter: filterPkgInstall
   },
   {
@@ -2537,6 +4095,23 @@ export const FILTER_RULES = [
     id: "playwright",
     preserveTailOnFail: true,
     pattern: /^(?:(?:npx|pnpm|yarn|bunx)(?:\.cmd|\.exe)?\s+)?playwright(?:\.cmd|\.exe)?\s+test(?:\s|$)/i,
+    match(cmd) {
+      if (this.pattern.test(cmd)) return true;
+      const pm = parsePkgManagerCommand(cmd);
+      if (!pm) return false;
+      if (
+        pm.action !== "run" &&
+        pm.manager !== "npm" &&
+        pm.subcommand === "playwright" &&
+        /^\s+test(?:\s|$)/i.test(pm.rest)
+      ) {
+        return { matched: true, skipTarget: pm.rest };
+      }
+      if (pm.action === "exec" && /^\s+playwright(?:\.cmd|\.exe)?\s+test(?:\s|$)/i.test(pm.rest)) {
+        return { matched: true, skipTarget: pm.rest };
+      }
+      return false;
+    },
     filter: filterPlaywright
   }
 ];
@@ -2642,6 +4217,20 @@ export function applyFilterRule(ruleId, rawStdout, rawStderr, exitCode = 0, opti
     (rawStderr ? (rawStdout && !rawStdout.endsWith("\n") ? "\n" : "") + rawStderr : "");
   const rawBytes = Buffer.byteLength(rawCombined, "utf8");
   const cleaned = stripAnsiAndProgress(rawCombined);
+  // A complete passing log needs no footer. Don't withhold its last few hundred bytes to reserve one.
+  const completePassingLog = ruleId === "build-lint"
+    ? Buffer.byteLength(cleaned, "utf8") <= maxBytes
+    : ruleId === "test-runner" && rawBytes <= maxBytes && !isJsonLikeFn?.(cleaned);
+  if (exitCode === 0 && !options.note && completePassingLog) {
+    return {
+      filteredText: cleaned,
+      rawBytes,
+      filteredBytes: Buffer.byteLength(cleaned, "utf8"),
+      wasFiltered: false,
+      truncated: false,
+      crushedJson: false
+    };
+  }
 
   let rule = FILTER_RULES.find((r) => r.id === ruleId);
   if (!rule && typeof ruleId === "string" && ruleId.startsWith("custom:")) {
@@ -2682,13 +4271,16 @@ export function applyFilterRule(ruleId, rawStdout, rawStderr, exitCode = 0, opti
 
   const noteParts = [];
   if (options.note) noteParts.push(options.note);
+  const passingTest = exitCode === 0 && (ruleId === "test-runner" || ruleId === "playwright");
+  const queryHint = passingTest ? "use ctx_search for details missing from this preview" : "query via agy-dart_context ctx_search";
+  const indexLabel = options.missingTail ? "partial output indexed" : options.truncatedCapture ? "head+tail output indexed" : "full output indexed";
   const sourceHint = options.sourceId
-    ? ` full output indexed as ${options.sourceId} (query via agy-dart_context ctx_search)`
+    ? ` ${indexLabel} as ${options.sourceId} (${queryHint})`
     : "";
 
   const reserveFooter = Math.max(
-    220,
-    140 +
+    240,
+    160 +
       Buffer.byteLength(String(ruleId || ""), "utf8") +
       Buffer.byteLength(noteParts.join(", "), "utf8") +
       Buffer.byteLength(sourceHint, "utf8")
@@ -2730,6 +4322,7 @@ export function applyFilterRule(ruleId, rawStdout, rawStderr, exitCode = 0, opti
           cleanedStderr,
           command: typeof options.command === "string" ? options.command : "",
           maxBytes: crushBudget,
+          inputBudget: options.note ? crushBudget : maxBytes,
           sourceId: options.sourceId || null,
           notes: ruleNotes
         })
@@ -2758,11 +4351,57 @@ export function applyFilterRule(ruleId, rawStdout, rawStderr, exitCode = 0, opti
     }
   }
 
-  const keepTail = exitCode !== 0 && (Boolean(rule?.preserveTailOnFail) || Boolean(rule?.custom));
-  if (Buffer.byteLength(filtered, "utf8") > maxBytes - reserveFooter) {
-    filtered = keepTail
-      ? truncateHeadTailUtf8Safe(filtered, maxBytes - reserveFooter)
-      : truncateUtf8Safe(filtered, maxBytes - reserveFooter);
+  // When a rule preserves its complete input, the preview itself needs no footer.
+  if (!options.note && !noteParts.length && !crushedJson && filtered === cleaned && Buffer.byteLength(cleaned, "utf8") <= maxBytes) {
+    return { filteredText: cleaned, rawBytes, filteredBytes: Buffer.byteLength(cleaned, "utf8"), wasFiltered: false, truncated: false, crushedJson: false };
+  }
+  const keepTail = exitCode !== 0 && Boolean(rule);
+  const computeBodyBudget = () => {
+    const reserve = Math.max(
+      reserveFooter,
+      (exitCode !== 0 ? 200 : 180) +
+        Buffer.byteLength(String(ruleId || ""), "utf8") +
+        Buffer.byteLength(noteParts.join(", "), "utf8") +
+        Buffer.byteLength(sourceHint, "utf8")
+    );
+    return Math.max(0, maxBytes - reserve);
+  };
+  let bodyBudget = computeBodyBudget();
+  let templateFolded = false;
+  const skipTemplateFold = ruleId === "git-diff" || ruleId === "git-status";
+  if (
+    !crushedJson &&
+    !skipTemplateFold &&
+    Buffer.byteLength(filtered, "utf8") > bodyBudget &&
+    !(isJsonLikeFn && isJsonLikeFn(filtered))
+  ) {
+    const tpl = collapseRepetitiveLogTemplates(filtered);
+    if (tpl.folded) {
+      filtered = tpl.text;
+      templateFolded = true;
+      truncated = true;
+      noteParts.push("template-folded");
+      bodyBudget = computeBodyBudget();
+    }
+  }
+  if (Buffer.byteLength(filtered, "utf8") > bodyBudget) {
+    if (exitCode !== 0) {
+      const anchored = compactFailureWithErrorAnchors(filtered, bodyBudget);
+      if (anchored !== null) {
+        filtered = anchored;
+        noteParts.push("error-anchors");
+      } else {
+        filtered = keepTail
+          ? truncateHeadTailUtf8Safe(filtered, bodyBudget)
+          : truncateUtf8Safe(filtered, bodyBudget);
+      }
+    } else if (ruleId === "build-lint" && !crushedJson) {
+      filtered = fitBuildOutputEnds(filtered, bodyBudget);
+    } else if (rule && !rule.custom && !crushedJson) {
+      filtered = truncateHeadTailUtf8Safe(filtered, bodyBudget, "\n... [middle output omitted] ...\n");
+    } else {
+      filtered = truncateUtf8Safe(filtered, bodyBudget);
+    }
     truncated = true;
   }
 
@@ -2772,6 +4411,7 @@ export function applyFilterRule(ruleId, rawStdout, rawStderr, exitCode = 0, opti
   if (
     !truncated &&
     !crushedJson &&
+    !templateFolded &&
     !options.note &&
     !hasRuleNotes &&
     filteredBodyBytes >= rawBytes &&
@@ -2782,7 +4422,8 @@ export function applyFilterRule(ruleId, rawStdout, rawStderr, exitCode = 0, opti
   }
 
   const savedBytes = Math.max(0, rawBytes - filteredBodyBytes);
-  const wasFiltered = truncated || crushedJson || savedBytes >= 256 || Boolean(options.note) || hasRuleNotes;
+  const wasFiltered =
+    truncated || crushedJson || templateFolded || savedBytes >= 256 || Boolean(options.note) || hasRuleNotes;
 
   if (wasFiltered) {
     const pct = rawBytes > 0 ? ((savedBytes / rawBytes) * 100).toFixed(0) : "0";

@@ -1,18 +1,28 @@
 {
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agy-dart",
   "displayName": "agy-dart",
-  "version": "1.3.0",
-  "description": "All-in-one Antigravity latency accelerator, KV-cache protector & context-window guard: batched code search/edits/outlines/checks, transparent CLI & JSON crushing, unified config, heading-aware SQLite FTS5, and a CSRF-hardened live Sidecar dashboard.",
+  "version": "1.20.4",
+  "description": "Antigravity speed & token optimizer: batched code search/edits/checks, CLI output filtering, SQLite FTS5 context guard, KV-cache monitor & Sidecar.",
+  "license": "MIT",
+  "keywords": [
+    "antigravity",
+    "prompt-caching",
+    "kv-cache",
+    "token-optimization",
+    "context-management",
+    "mcp",
+    "fts5",
+    "ripgrep",
+    "performance"
+  ],
   "logo": "assets/logo.svg",
   "author": {
     "name": "zou172866",
     "url": "https://github.com/zou172866"
   },
-  "homepage": "https://github.com/zou172866/agy-dart",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/zou172866/agy-dart.git"
-  },
+  "homepage": "https://github.com/zou172866/Antigravity-agy-dart",
+  "repository": "https://github.com/zou172866/Antigravity-agy-dart",
   "suggestedPrompts": [
     "Search symbols across the codebase, outline large files, and apply multi-file edits with inline verification",
     "Analyze a large build or server log in the sandbox and summarize only the root causes",

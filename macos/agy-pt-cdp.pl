@@ -632,6 +632,13 @@ sub parse_transcript_telemetry {
   my $last_tps = 0;
   my $prev_step_ms = undef;
 
+  my $compaction_count = 0;
+  my $just_compacted = 0;
+  my $last_compacted_at_ms = undef;
+  my $last_step_at_ms = undef;
+  my $last_step_type = '';
+  my $pending_tool_calls = 0;
+
   my $json_parser = JSON::PP->new->utf8(0);
   for my $raw_line (split /\r?\n/, ($jsonl_text // '')) {
     $raw_line =~ s/^\s+|\s+$//g;
@@ -640,7 +647,28 @@ sub parse_transcript_telemetry {
     next unless ref($obj) eq 'HASH';
 
     my $created_ms = parse_iso_ms($obj->{created_at} // $obj->{timestamp} // $obj->{ts});
-    my $is_planner = (($obj->{type} // '') eq 'PLANNER_RESPONSE');
+    my $step_type = (!ref($obj->{type}) && defined($obj->{type})) ? $obj->{type} : '';
+    $step_type =~ s/^\s+|\s+$//g;
+    my $is_planner = ($step_type eq 'PLANNER_RESPONSE');
+    my $kind_raw = '';
+    for my $kfield ('kind', 'request_kind', 'purpose') {
+      if (defined($obj->{$kfield}) && !ref($obj->{$kfield}) && length($obj->{$kfield})) {
+        $kind_raw = $obj->{$kfield};
+        $kind_raw =~ s/^\s+|\s+$//g;
+        last;
+      }
+    }
+    my $is_compaction = (
+      $step_type eq 'CHECKPOINT' ||
+      $step_type eq 'COMPACTION' ||
+      ($obj->{is_compaction} ? 1 : 0) ||
+      ($obj->{compaction} ? 1 : 0) ||
+      ($obj->{isCompaction} ? 1 : 0) ||
+      ($kind_raw =~ /^compact/i ? 1 : 0)
+    ) ? 1 : 0;
+
+    $last_step_at_ms = $created_ms if defined $created_ms;
+    $last_step_type = $step_type if length($step_type);
 
     my $usage = ref($obj->{usage}) eq 'HASH' ? $obj->{usage} : {};
     my $umeta = ref($obj->{usageMetadata}) eq 'HASH' ? $obj->{usageMetadata} : {};
@@ -650,47 +678,74 @@ sub parse_transcript_telemetry {
     my $cc  = to_non_neg_num($usage->{cache_creation_input_tokens});
     my $out = to_non_neg_num($obj->{output_tokens} // $usage->{output_tokens} // $umeta->{candidatesTokenCount});
 
-    my $has_usage = ($is_planner && ($inp > 0 || $cr > 0 || $cc > 0 || $out > 0)) ? 1 : 0;
-    if ($has_usage) {
-      $turns++;
-      if (defined($obj->{model}) && !ref($obj->{model}) && $obj->{model} =~ /\S/) {
-        $last_model = $obj->{model};
-        $last_model =~ s/^\s+|\s+$//g;
-      }
+    if ($is_compaction) {
+      $compaction_count++;
+      $just_compacted = 1;
+      $last_compacted_at_ms = $created_ms if defined $created_ms;
+      $warm_in_sum = 0;
+      $warm_cr_sum = 0;
+      $pending_tool_calls = 0;
       my $ctx = $inp + $cr + $cc;
       $current_ctx = $ctx if $ctx > 0;
       $total_in  += ($inp + $cc);
       $total_cr  += $cr;
       $total_out += $out;
+    } else {
+      my $has_usage = ($is_planner && ($inp > 0 || $cr > 0 || $cc > 0 || $out > 0)) ? 1 : 0;
+      if ($has_usage) {
+        $turns++;
+        $just_compacted = 0;
+        if (defined($obj->{model}) && !ref($obj->{model}) && $obj->{model} =~ /\S/) {
+          $last_model = $obj->{model};
+          $last_model =~ s/^\s+|\s+$//g;
+        }
+        my $ctx = $inp + $cr + $cc;
+        $current_ctx = $ctx if $ctx > 0;
+        $total_in  += ($inp + $cc);
+        $total_cr  += $cr;
+        $total_out += $out;
 
-      if ($turns > 1 || $cr > 0) {
-        $warm_in_sum += ($inp + $cc);
-        $warm_cr_sum += $cr;
-      }
-      $last_turn_at_ms = $created_ms if defined $created_ms;
+        if ($turns > 1 || $cr > 0) {
+          $warm_in_sum += ($inp + $cc);
+          $warm_cr_sum += $cr;
+        }
+        $last_turn_at_ms = $created_ms if defined $created_ms;
 
-      if ($out > 0 && defined($created_ms) && defined($prev_step_ms)) {
-        my $diff_sec = ($created_ms - $prev_step_ms) / 1000.0;
-        if ($diff_sec >= 1.0 && $diff_sec <= 600) {
-          my $dur = $diff_sec;
-          $tps_out_sum += $out;
-          $tps_dur_sum += $dur;
-          $last_out = $out;
-          $last_dur = round2_num($dur);
-          $last_tps = round1_num($out / $dur);
-        } elsif ($last_out == 0) {
+        if ($out > 0 && defined($created_ms) && defined($prev_step_ms)) {
+          my $diff_sec = ($created_ms - $prev_step_ms) / 1000.0;
+          if ($diff_sec >= 1.0 && $diff_sec <= 600) {
+            my $dur = $diff_sec;
+            $tps_out_sum += $out;
+            $tps_dur_sum += $dur;
+            $last_out = $out;
+            $last_dur = round2_num($dur);
+            $last_tps = round1_num($out / $dur);
+          } elsif ($last_out == 0) {
+            $last_out = $out;
+          }
+        } elsif ($out > 0 && $last_out == 0) {
           $last_out = $out;
         }
-      } elsif ($out > 0 && $last_out == 0) {
-        $last_out = $out;
+      } elsif (defined($obj->{model}) && !ref($obj->{model}) && $obj->{model} =~ /\S/ && !length($last_model)) {
+        $last_model = $obj->{model};
+        $last_model =~ s/^\s+|\s+$//g;
       }
-    } elsif (defined($obj->{model}) && !ref($obj->{model}) && $obj->{model} =~ /\S/ && !length($last_model)) {
-      $last_model = $obj->{model};
-      $last_model =~ s/^\s+|\s+$//g;
+
+      if ($is_planner) {
+        $pending_tool_calls = (ref($obj->{tool_calls}) eq 'ARRAY' && scalar(@{$obj->{tool_calls}}) > 0)
+          ? scalar(@{$obj->{tool_calls}})
+          : 0;
+      } elsif ($step_type eq 'GENERIC') {
+        $pending_tool_calls = $pending_tool_calls > 0 ? ($pending_tool_calls - 1) : 0;
+      } elsif ($step_type eq 'USER_INPUT') {
+        $pending_tool_calls = 0;
+      }
     }
 
     $prev_step_ms = $created_ms if defined $created_ms;
   }
+
+  my $awaiting_tool_result = $pending_tool_calls > 0 ? 1 : 0;
 
   my ($profile_id, $window_tokens, $ttl_sec) = resolve_model_profile_info($last_model);
   my $warn_tokens = int($window_tokens * 0.65 + 0.5);
@@ -709,7 +764,7 @@ sub parse_transcript_telemetry {
   $idle_sec = 0 if defined($idle_sec) && $idle_sec < 0;
 
   my $cache_temp = 'cold';
-  if ($current_ctx >= 4000 && defined($idle_sec)) {
+  if (!$just_compacted && $current_ctx >= 4000 && defined($idle_sec)) {
     if ($idle_sec < 60) {
       $cache_temp = 'hot';
     } elsif ($idle_sec < $ttl_sec) {
@@ -720,12 +775,14 @@ sub parse_transcript_telemetry {
   }
 
   my $compact_advice = 'none';
-  if ($current_ctx >= $crit_tokens) {
-    $compact_advice = 'critical_compact';
-  } elsif ($cache_temp eq 'cold' && $current_ctx >= $cold_tokens) {
-    $compact_advice = 'opportunistic_cold_compact';
-  } elsif ($cache_temp ne 'cold' && $weighted_hit_rate >= 0.85 && $current_ctx >= $delay_min) {
-    $compact_advice = 'delay_hot_cache';
+  if (!$just_compacted) {
+    if ($current_ctx >= $crit_tokens) {
+      $compact_advice = 'critical_compact';
+    } elsif ($cache_temp eq 'cold' && $current_ctx >= $cold_tokens) {
+      $compact_advice = 'opportunistic_cold_compact';
+    } elsif ($cache_temp ne 'cold' && $weighted_hit_rate >= 0.85 && $current_ctx >= $delay_min) {
+      $compact_advice = 'delay_hot_cache';
+    }
   }
 
   return {
@@ -752,6 +809,13 @@ sub parse_transcript_telemetry {
     idleSec              => defined($idle_sec) ? (0 + $idle_sec) : JSON::PP::null,
     cacheTemperature     => $cache_temp,
     compactAdvice        => $compact_advice,
+    compactionCount      => 0 + $compaction_count,
+    justCompacted        => $just_compacted ? JSON::PP::true : JSON::PP::false,
+    lastCompactedAtMs    => defined($last_compacted_at_ms) ? (0 + $last_compacted_at_ms) : JSON::PP::null,
+    lastStepAtMs         => defined($last_step_at_ms) ? (0 + $last_step_at_ms) : JSON::PP::null,
+    lastStepType         => $last_step_type,
+    pendingToolCalls     => 0 + $pending_tool_calls,
+    awaitingToolResult   => $awaiting_tool_result ? JSON::PP::true : JSON::PP::false,
     updatedAtMs          => 0 + $now_ms,
   };
 }
@@ -857,7 +921,9 @@ sub collect_telemetry_snapshot {
       $idle = 0 if $idle < 0;
       $parsed->{idleSec} = 0 + $idle;
       my $ttl = $parsed->{ttlSec} || 300;
-      if ($parsed->{currentContextTokens} >= 4000) {
+      if ($parsed->{justCompacted}) {
+        $parsed->{cacheTemperature} = 'cold';
+      } elsif ($parsed->{currentContextTokens} >= 4000) {
         $parsed->{cacheTemperature} = $idle < 60 ? 'hot' : ($idle < $ttl ? 'warm' : 'cold');
       }
     }
@@ -906,6 +972,10 @@ sub telemetry_change_key {
     $snap->{lastTps} // 0,
     $snap->{cacheTemperature} // '',
     $snap->{compactAdvice} // '',
+    $snap->{compactionCount} // 0,
+    ($snap->{justCompacted} ? 1 : 0),
+    (!ref($snap->{lastStepAtMs}) && defined($snap->{lastStepAtMs}) ? $snap->{lastStepAtMs} : 0),
+    $snap->{pendingToolCalls} // 0,
     $snap->{dartStats}{totalEvents} // 0,
     $snap->{dartStats}{savedBytes} // 0
   );

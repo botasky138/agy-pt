@@ -1,50 +1,50 @@
 ---
 name: agy-dart
-description: >-
-  Workflow playbook for agy-dart dual-engine acceleration, transparent CLI filtering,
-  KV-cache diagnostics, read deduplication, and SQLite FTS5 context protection.
+description: Batch code work, filter logs, search indexed docs and diagnose context or cache usage.
 ---
 
-# agy-dart Playbook
+# agy-dart
 
-`agy-dart` unites two zero-dependency engines plus four lifecycle hooks inside one Antigravity plugin:
-1. **`agy-dart_fast`** — batched search/outlines/edits/checks (`<= 8.8 KB` inline).
-2. **`agy-dart_context`** — local sandbox filtering & heading-aware SQLite FTS5 (`~/.agy-dart/context.db`).
-3. **Lifecycle Guards** — prefix-stable `SessionStart` (with `git HEAD`-cached repo hubs), `PreToolUse` (transparent `overwrite` CLI filtering with 3-stage context-preserving `git diff` + 4-tier read guard: 45 KiB / 800-line source 2-strike, 16 KB noise/minified, 128 KB `.patch`/`.diff` + 2-strike unchanged read dedup + independent 16 KB shell dump guard), `PostToolUse` (edit/compaction dedup invalidation), and `PreInvocation` (zero-prefix-pollution UI-only KV-cache watermark/TTL alerts).
+## Search, read, edit and verify
 
-## 1. Thinking in Code (`ctx_execute`)
+In Antigravity, pass `cwd` and `toolSummary` when calling directly exposed `mcp_agy-dart_fast_*` tools (`fast-eager`), or set `ServerName: "agy-dart_fast"` and `cwd` via `call_mcp_tool` (`lazy`; run `node ~/.gemini/config/plugins/agy-dart/scripts/install.mjs tool-loading lazy` and restart if a host/model repeatedly omits `toolSummary`).
 
-For logs, test dumps, CSV/JSON files, or API responses larger than 16 KB, extract only the computed facts in the sandbox (`timeoutSec`: 1–300, default 120s; pass `cwd` when targeting a specific workspace directory; supports both CommonJS `require` and top-level ESM `import`):
+| Tool | Common arguments |
+| --- | --- |
+| `batch_search` | `queries: [{type, pattern, ...}]` (`text`/`regex`/`glob`/`fuzzy`/read-only `git`). Options: `outputMode` (`content`/`files_with_matches`/`count`), `multiline`, `fileType`, `sortBy: "mtime"`, `path`, `glob`, `contextLines`, `maxResults`. Pass `contextLines` when surrounding context is needed to confirm an edit location, avoiding an extra search-then-read round-trip. |
+| `read_slices` | `outlines` (10–20 files/batch for symbols or patch hunks); 1-based ranges via `slices: [{path, ranges: [[s, e]]}]` or `lineRanges: ["file:s-e"]`. |
+| `apply_edits` | `edits: [{path, hunks: [{target, replacement}]}]` or `create`. Use `dryRun` to preview, `verify` to check post-write, `bestEffort` only when partial commits are OK. |
+| `run_checks` | `commands: [{name, command, cwd?, timeoutSec?}]`. Route `>60s`/async jobs (`WaitMsBeforeAsync <= 2000`, `IsDaemon: true`) to native `run_command` + `manage_task`. |
+
+Inline wire cap for `agy-dart_fast` is `<=8.8 KB` UTF-8: `maxChars` (soft-clamped to `<=8800`) and `apply_edits.maxVerifyChars` (soft-clamped to `<=7500`) automatically clamp oversized values instead of rejecting the call.
+
+Read guard defaults: 45 KiB source, 128 KiB patches, 16 KB noisy/minified (soft mode allows one retry; prefer ranged reads).
+
+## Filter large output
+
+On `agy-dart_context`, call `ctx_execute` with `intent` first. Inline `code` (`<=5` lines / ~400 chars) supports `javascript`/`nodejs` (CJS + ESM), `python`, `shell`, `powershell`, `cmd` (`cwd`, `timeoutSec` 1–300, default 120).
+
+For longer scripts, write to `<Artifact Directory Path>/scratch/agy_ctx_trace.py` (`<appDataDir>/brain/<conversation-id>/scratch/agy_ctx_trace.py`; non-Antigravity hosts: OS temp outside repo such as `"file": "/tmp/agy_ctx_trace.py"`), then pass `file` + `args`:
 
 ```json
 {
-  "language": "javascript",
-  "code": "const fs = require('fs'); const lines = fs.readFileSync('build.log', 'utf8').split(/\\r?\\n/); const errs = lines.filter(l => /error|exception/i.test(l)); console.log(JSON.stringify({ totalLines: lines.length, errorCount: errs.length, sample: errs.slice(0, 20) }, null, 2));",
-  "intent": "Count and sample errors from build.log",
-  "timeoutSec": 120
+  "intent": "Analyze slow queries in trace.json",
+  "language": "python",
+  "file": "/home/<user>/.gemini/antigravity/brain/<conversation-id>/scratch/agy_ctx_trace.py",
+  "args": ["trace.json"]
 }
 ```
 
-## 2. Heading-Aware Docs & URLs (`ctx_index` + `ctx_search`)
+Return only needed counts/errors. Foreground commands filter to `<=8.8 KB` inline with exit codes and searchable redacted logs. Project filters live in `.agy-dart/filters.json`; read `examples/filters.json` or `examples/ctx_trace_summary.py` on demand.
 
-1. Index once: `ctx_index({ path: "docs/spec.md", label: "Spec" })` or `ctx_index({ url: "https://..." })`. Markdown documents preserve heading breadcrumbs (`H1 > H2 > H3`) and fenced code blocks.
-2. Search repeatedly via Porter BM25 + Trigram RRF: `ctx_search({ queries: ["rate limit", "OAuthError"], limit: 5 })`.
-3. After `/compact`, call `ctx_resume({})` to recover recent indexed `sourceId` handles plus the structured `sessionCheckpoint` (modified files + latest test/build status) while clearing session read-dedup entries.
+## Indexed retrieval and recovery
 
-## 3. Transparent CLI Filtering, SmartCrusher, Config & Read Dedup
+Index docs, directories, or URLs once via `ctx_index({path|url, glob?, maxFiles?, label})` (directory collections respect `.antigravityignore`, skip binaries, apply the configured sensitive-file guard, and deduplicate by SHA-256), query via `ctx_search({queries, sourceId, limit, offset})` (pass multi-synonym `queries` arrays for RRF fusion across BM25, trigram, and 2-char CJK fallback with match-centered snippets), or expand a hit's full/adjacent chunks via `ctx_search({sourceId, ord, contextChunks})`. Batch commands via `ctx_batch({commands, queries})`. Division of labor: keep small hot files in context (CAG), search live repo code via `batch_search`, index large static docs/collections via `ctx_index` + `ctx_search`, and run whole-dataset counts/filters/sorts via `ctx_execute`. Prefer `/compact <focus>` (and `/btw <question>` for isolated side queries); after compaction call `ctx_resume({})` (`sessionId` on shared hosts).
 
-- Single noisy commands (`git status/diff/log`, `npm/pnpm/yarn/node/pytest/cargo/go` tests, builds, linters, installs, `docker build`, `gh`, `kubectl`, `terraform`, `playwright`) and safe `cd <dir> && <cmd> 2>&1` wrappers are transparently compacted `<= 8.8 KB` via `PreToolUse.overwrite` + `hooks/cli-filter.mjs` (preserving exact exit codes, applying project `.agy-dart/filters.json`, structurally compacting large JSON/JSONL via SmartCrusher, and indexing redacted raw output into FTS5). Background streaming tasks (`WaitMsBeforeAsync <= 2000` or `IsDaemon: true`) and long `>60s` builds bypass `cli-filter.mjs` automatically so `manage_task(status)` receives live streaming logs.
-- `ctx_index({ url })` enforces SSRF protection (`http:`/`https:` only, max 5 redirects, per-hop DNS private/loopback/IPv6-mapped blocking with IP pinning), and common credentials are redacted before indexing/returning.
-- Redundant unchanged `read_file` calls in the same direct conversation are caught on strike 1 (retry once to bypass), and automatically decay after `readDedupMaxSteps` (default 40 steps) so deep long-horizon tasks never waste invocations re-verifying earlier files. Opt-in modified-file compact diff-read (`diffRead: true` in `~/.agy-dart/config.json` or `AGY_DART_ENABLE_DIFF_READ=1`) is OFF by default and strictly scoped to the same direct conversation within recent turns/age.
-- Unified config: configure persistent toggles in `~/.agy-dart/config.json` (overridable via `AGY_DART_*` env vars, including `readGuardMode: "soft"|"strict"|"off"`, `noiseMaxReadBytes`, `reviewMaxReadBytes`, `shellDumpMaxBytes`, `exemptPaths`, `exemptExtensions`); run `node scripts/install.mjs doctor` or `ctx_doctor` to inspect effective settings and cutoff provenance.
+## Diagnostics
 
-## 4. KV-Cache Diagnostics, Audit, Simulation & DB Maintenance
+Use the **agy-dart Context** panel for KV-cache hits, context usage, **Safety Monitor** (Issue #1886), and handoff (or `/context` in Antigravity CLI). On `v2.35.1+`, emit `[agy-dart Context](sidecar://agy-dart/dashboard/)` sparingly when surfacing diagnostics or requested—never in routine turns. `ctx_stats` and `ctx_doctor` render inline MCP App cards on `v2.34.0+` UI hosts and compact JSON on CLI/IDE. Override guards, `cliFilter` (`false` under strict enterprise hooks), safety audit (`safetyAudit`, `safetyLogPaths`, `safetyWindowHours`), or diff reads in `~/.agy-dart/config.json` (env overrides file). Prune old DB rows via `ctx_purge({scope: "stale", olderThanDays: 14, vacuum: true})`.
 
-- Check live Prompt Cache hit rate, 1s TTL countdown, 7-bucket context composition, subagent breakdown, feature ROI (`featureRoi`), and one-click **Handoff Brief** in the **agy-dart Context** Aux Pane Sidecar dashboard (or run `ctx_stats` / `ctx_doctor`).
-- Prune stale entries (>14 days) and reclaim disk space: `ctx_purge({ scope: "stale", olderThanDays: 14, vacuum: true })`.
-- Run offline cache audit, policy replay, prefix budget & transcript benchmarks (install with `--with-devtools` or run from source repo):
-  ```bash
-  npm run prefix:budget
-  npm run cache:audit -- --workspace . --no-live
-  npm run cache:simulate
-  ```
+Devtools CLI (`--with-devtools` or repo): `npm run prefix:budget`, `npm run cache:audit -- --workspace . --no-live`, `npm run safety:audit`, `node bin/agy-dart.mjs audit safety|skills --workspace .`, `npm run cache:simulate`. Keep `agy-dart_fast` in-workspace (use native `read_file` outside workspace for 0 cloud checks); after `git push`, PRs, browser chains, or repeated safety escalations, hand off to a fresh window. For blocks, rollbacks, filter errors, cache drops, or quota burn, read `references/error-playbook.md` on demand.
+
+Memory and retro require a repo checkout or a `--with-devtools` install. From the target workspace, replace `<agy-dart-dir>` with the absolute path to that checkout or installation. Run `node "<agy-dart-dir>/bin/agy-dart.mjs" memory audit --workspace .` (read `references/memory-consolidate-playbook.md` first) or `node "<agy-dart-dir>/bin/agy-dart.mjs" audit retro --days 14`.

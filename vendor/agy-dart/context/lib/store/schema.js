@@ -1,6 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 import { getEffectiveConfig } from "../config.js";
+import { truncateUtf8Safe } from "../stable-json.js";
 
 export const MAX_CHUNK_BYTES = 4096;
 export const SNIPPET_MAX_BYTES = 800;
@@ -12,12 +13,26 @@ export const MAX_OUTLINE_CACHE_DB_ENTRIES = 512;
 export const MAX_OUTLINE_JSON_BYTES = 128 * 1024;
 export const DEFAULT_FILE_READ_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_CUTOFF_BYTES = 46080; // 45 KiB — aligns with Antigravity read_file host return cap
+export const CURRENT_SCHEMA_USER_VERSION = 156;
+const REQUIRED_CORE_TABLES = Object.freeze([
+  "meta",
+  "sources",
+  "events",
+  "file_reads",
+  "file_snapshots",
+  "repo_cache",
+  "ghost_interceptions",
+  "session_checkpoints",
+  "outline_cache",
+  "chunks",
+  "chunks_tri"
+]);
 
 export const FILE_CATEGORIES = {
   images: {
     id: "images",
     name: "Images",
-    extensions: [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico", ".tiff", ".psd"]
+    extensions: [".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".avif", ".svg", ".bmp", ".ico", ".tiff", ".psd"]
   },
   documents: {
     id: "documents",
@@ -37,7 +52,7 @@ export const FILE_CATEGORIES = {
   music: {
     id: "music",
     name: "Music",
-    extensions: [".mp3", ".wav", ".ogg", ".flac", ".aac", ".m4a", ".wma", ".midi"]
+    extensions: [".mp3", ".wav", ".ogg", ".flac", ".aac", ".m4a", ".amr", ".wma", ".midi"]
   },
   video: {
     id: "video",
@@ -61,10 +76,7 @@ export const DEFAULT_EXEMPT_EXTENSIONS = Array.from(
 
 /** Truncate string strictly by UTF-8 byte length without splitting multi-byte chars */
 export function truncateUtf8Bytes(text, maxBytes) {
-  if (!text) return "";
-  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
-  const sliced = Buffer.from(text, "utf8").subarray(0, Math.max(0, maxBytes)).toString("utf8");
-  return sliced.replace(/\uFFFD+$/, "");
+  return truncateUtf8Safe(text, maxBytes);
 }
 
 
@@ -93,6 +105,34 @@ export function sanitizeTrigramQuery(query) {
   return tokens.map((t) => `"${t.replace(/"/g, '""')}"`).join(" ");
 }
 
+const SHORT_CJK_EXACT_RE = /^[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff]{2}$/;
+const SHORT_CJK_EXTRACT_RE =
+  /[a-zA-Z0-9_]+(?:-[a-zA-Z0-9_]+)*|[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff]+/g;
+
+/**
+ * Extract normalized lowercase substring terms when a query contains at least one
+ * 2-character CJK/Kana/Hangul token (which FTS5 trigram skips at <3 chars and
+ * unicode61 misses inside unspaced CJK sentences). Returns [] otherwise.
+ */
+export function extractShortCjkQueryTerms(query) {
+  if (!query || typeof query !== "string") return [];
+  const cleaned = query.trim().replace(/[\x00-\x1f]/g, " ");
+  if (!cleaned) return [];
+  const rawTokens = cleaned.match(SHORT_CJK_EXTRACT_RE);
+  if (!rawTokens || rawTokens.length === 0) return [];
+  if (!rawTokens.some((t) => SHORT_CJK_EXACT_RE.test(t))) return [];
+  const seen = new Set();
+  const terms = [];
+  for (const tok of rawTokens) {
+    const norm = tok.toLowerCase();
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    terms.push(norm);
+    if (terms.length >= 8) break;
+  }
+  return terms;
+}
+
 export class SchemaMethods {
   /** Initialize tables, FTS5 virtual tables, and indexes */
   initSchema() {
@@ -101,7 +141,10 @@ export class SchemaMethods {
     const initStart = Date.now();
     try {
       this.db.exec(`PRAGMA busy_timeout = ${busyMs};`);
-      this.db.exec("PRAGMA journal_mode = WAL;");
+      const jmRow = this.db.prepare("PRAGMA journal_mode").get();
+      if (!jmRow || String(jmRow.journal_mode || "").toLowerCase() !== "wal") {
+        this.db.exec("PRAGMA journal_mode = WAL;");
+      }
       this.db.exec("PRAGMA synchronous = NORMAL;");
     } catch (err) {
       const msg = String(err?.message || err || "");
@@ -110,6 +153,33 @@ export class SchemaMethods {
         throw err;
       }
       // Fallback if PRAGMA configuration is restricted
+    }
+
+    // Hot-path fast skip for short-lived hook processes when DB is already at current schema & all upgraded columns exist
+    try {
+      const uvRow = this.db.prepare("PRAGMA user_version").get();
+      if (Number(uvRow?.user_version ?? 0) === CURRENT_SCHEMA_USER_VERSION) {
+        const tblRow = this.db
+          .prepare(`
+            SELECT COUNT(*) AS cnt
+            FROM sqlite_master
+            WHERE type = 'table'
+              AND (
+                name IN ('meta', 'repo_cache', 'session_checkpoints', 'outline_cache', 'chunks', 'chunks_tri')
+                OR (name = 'events' AND sql LIKE '%execution_receipt%' AND sql LIKE '%source_id%' AND sql LIKE '%claim_fingerprint%' AND sql LIKE '%claimed_conv%')
+                OR (name = 'sources' AND sql LIKE '%content_hash%' AND sql LIKE '%origin_session_id%')
+                OR (name = 'file_reads' AND sql LIKE '%ctime_ms%' AND sql LIKE '%ino%' AND sql LIKE '%read_step%' AND sql LIKE '%read_turn_seq%' AND sql LIKE '%read_context_tokens%')
+                OR (name = 'file_snapshots' AND sql LIKE '%full_read_ts%' AND sql LIKE '%full_read_seq%' AND sql LIKE '%ino%' AND sql LIKE '%read_step%')
+                OR (name = 'ghost_interceptions' AND sql LIKE '%recall_closed%')
+              )
+          `)
+          .get();
+        if (Number(tblRow?.cnt ?? 0) === REQUIRED_CORE_TABLES.length) {
+          return;
+        }
+      }
+    } catch {
+      // Fall through to full idempotent DDL & column migrations
     }
 
     // Standard tables
@@ -132,7 +202,8 @@ export class SchemaMethods {
         created_ts INTEGER NOT NULL,
         created_at TEXT NOT NULL,
         accessed_ts INTEGER NOT NULL,
-        content_hash TEXT
+        content_hash TEXT,
+        origin_session_id TEXT
       );
 
       CREATE INDEX IF NOT EXISTS idx_sources_session ON sources(session_id);
@@ -154,12 +225,17 @@ export class SchemaMethods {
         turn INTEGER NOT NULL DEFAULT 0,
         sandbox_bytes INTEGER NOT NULL DEFAULT 0,
         returned_bytes INTEGER NOT NULL DEFAULT 0,
+        execution_receipt TEXT,
+        source_id TEXT,
+        claim_fingerprint TEXT,
+        claimed_conv TEXT,
         created_at TEXT NOT NULL,
         accessed_at TEXT
       );
 
       CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id);
       CREATE INDEX IF NOT EXISTS idx_events_turn ON events(session_id, turn);
+      CREATE INDEX IF NOT EXISTS idx_events_tool_sandbox ON events(tool, sandbox_bytes);
 
       CREATE TABLE IF NOT EXISTS file_reads (
         session_id TEXT NOT NULL,
@@ -174,6 +250,8 @@ export class SchemaMethods {
         read_ts INTEGER NOT NULL,
         bypass_armed INTEGER NOT NULL DEFAULT 0,
         read_step INTEGER,
+        read_turn_seq INTEGER,
+        read_context_tokens INTEGER,
         PRIMARY KEY (session_id, file_path, start_line, end_line)
       );
 
@@ -194,6 +272,7 @@ export class SchemaMethods {
         bypass_armed INTEGER NOT NULL DEFAULT 0,
         full_read_ts INTEGER NOT NULL DEFAULT 0,
         full_read_seq INTEGER NOT NULL DEFAULT 0,
+        read_step INTEGER,
         PRIMARY KEY (session_id, file_path, start_line, end_line)
       );
 
@@ -216,6 +295,7 @@ export class SchemaMethods {
         blocked_ts INTEGER NOT NULL,
         recall_reads INTEGER NOT NULL DEFAULT 0,
         recall_bytes INTEGER NOT NULL DEFAULT 0,
+        recall_closed INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (session_id, file_path)
       );
 
@@ -245,23 +325,51 @@ export class SchemaMethods {
       CREATE INDEX IF NOT EXISTS idx_outline_cache_updated ON outline_cache(updated_ts);
     `);
 
-      // Idempotent schema upgrade: ensure sources.content_hash exists on legacy v2/v3 databases
+      // Idempotent schema upgrade: ensure sources.content_hash & origin_session_id exist on legacy databases
       const sourceCols = this.db.prepare("PRAGMA table_info(sources)").all();
-      if (!sourceCols.some((c) => c.name === "content_hash")) {
-        try {
-          this.db.exec("ALTER TABLE sources ADD COLUMN content_hash TEXT;");
-        } catch (err) {
-          if (!/duplicate column name/i.test(String(err?.message || ""))) throw err;
+      for (const colDef of [
+        { name: "content_hash", sql: "ALTER TABLE sources ADD COLUMN content_hash TEXT;" },
+        { name: "origin_session_id", sql: "ALTER TABLE sources ADD COLUMN origin_session_id TEXT;" }
+      ]) {
+        if (!sourceCols.some((c) => c.name === colDef.name)) {
+          try {
+            this.db.exec(colDef.sql);
+          } catch (err) {
+            if (!/duplicate column name/i.test(String(err?.message || ""))) throw err;
+          }
         }
       }
       this.db.exec("CREATE INDEX IF NOT EXISTS idx_sources_session_hash ON sources(session_id, content_hash);");
+      this.db.exec(
+        "CREATE INDEX IF NOT EXISTS idx_sources_origin_session ON sources(origin_session_id) WHERE origin_session_id IS NOT NULL;"
+      );
+
+      const eventCols = this.db.prepare("PRAGMA table_info(events)").all();
+      for (const colDef of [
+        { name: "execution_receipt", sql: "ALTER TABLE events ADD COLUMN execution_receipt TEXT" },
+        { name: "source_id", sql: "ALTER TABLE events ADD COLUMN source_id TEXT" },
+        { name: "claim_fingerprint", sql: "ALTER TABLE events ADD COLUMN claim_fingerprint TEXT" },
+        { name: "claimed_conv", sql: "ALTER TABLE events ADD COLUMN claimed_conv TEXT" }
+      ]) {
+        if (!eventCols.some((c) => c.name === colDef.name)) {
+          try {
+            this.db.exec(colDef.sql);
+          } catch (err) {
+            if (!/duplicate column name/i.test(String(err?.message || ""))) throw err;
+          }
+        }
+      }
+      this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_events_receipt ON events(execution_receipt) WHERE execution_receipt IS NOT NULL");
+      this.db.exec("CREATE INDEX IF NOT EXISTS idx_events_claim_fp ON events(claim_fingerprint) WHERE claim_fingerprint IS NOT NULL");
 
       // Idempotent schema upgrade: ensure file_reads tracks ctime_ms & ino to catch atomic replace / preserved-mtime edits
       const readCols = this.db.prepare("PRAGMA table_info(file_reads)").all();
       for (const colDef of [
         { name: "ctime_ms", sql: "ALTER TABLE file_reads ADD COLUMN ctime_ms REAL;" },
         { name: "ino", sql: "ALTER TABLE file_reads ADD COLUMN ino TEXT;" },
-        { name: "read_step", sql: "ALTER TABLE file_reads ADD COLUMN read_step INTEGER;" }
+        { name: "read_step", sql: "ALTER TABLE file_reads ADD COLUMN read_step INTEGER;" },
+        { name: "read_turn_seq", sql: "ALTER TABLE file_reads ADD COLUMN read_turn_seq INTEGER;" },
+        { name: "read_context_tokens", sql: "ALTER TABLE file_reads ADD COLUMN read_context_tokens INTEGER;" }
       ]) {
         if (!readCols.some((c) => c.name === colDef.name)) {
           try {
@@ -272,12 +380,13 @@ export class SchemaMethods {
         }
       }
 
-      // Idempotent schema upgrade: ensure file_snapshots tracks full_read_ts, full_read_seq & ino
+      // Idempotent schema upgrade: ensure file_snapshots tracks full_read_ts, full_read_seq, ino & read_step
       const snapCols = this.db.prepare("PRAGMA table_info(file_snapshots)").all();
       for (const colDef of [
         { name: "full_read_ts", sql: "ALTER TABLE file_snapshots ADD COLUMN full_read_ts INTEGER NOT NULL DEFAULT 0;" },
         { name: "full_read_seq", sql: "ALTER TABLE file_snapshots ADD COLUMN full_read_seq INTEGER NOT NULL DEFAULT 0;" },
-        { name: "ino", sql: "ALTER TABLE file_snapshots ADD COLUMN ino TEXT;" }
+        { name: "ino", sql: "ALTER TABLE file_snapshots ADD COLUMN ino TEXT;" },
+        { name: "read_step", sql: "ALTER TABLE file_snapshots ADD COLUMN read_step INTEGER;" }
       ]) {
         if (!snapCols.some((c) => c.name === colDef.name)) {
           try {
@@ -285,6 +394,16 @@ export class SchemaMethods {
           } catch (err) {
             if (!/duplicate column name/i.test(String(err?.message || ""))) throw err;
           }
+        }
+      }
+
+      // Idempotent schema upgrade: ensure ghost_interceptions tracks recall_closed for edit-window reset
+      const ghostCols = this.db.prepare("PRAGMA table_info(ghost_interceptions)").all();
+      if (!ghostCols.some((c) => c.name === "recall_closed")) {
+        try {
+          this.db.exec("ALTER TABLE ghost_interceptions ADD COLUMN recall_closed INTEGER NOT NULL DEFAULT 0;");
+        } catch (err) {
+          if (!/duplicate column name/i.test(String(err?.message || ""))) throw err;
         }
       }
     });
@@ -320,6 +439,8 @@ export class SchemaMethods {
       } else if (versionRow.value !== "3") {
         this.db.prepare("UPDATE meta SET value = '3' WHERE key = 'schema_version'").run();
       }
+      this.db.exec("DELETE FROM outline_cache WHERE symbols_json = '[]';");
+      this.db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_USER_VERSION};`);
     });
   }
 }

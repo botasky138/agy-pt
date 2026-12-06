@@ -1,21 +1,30 @@
 import {
   analyzeMultipleSessionsCache,
   BUST_DROP_RATIO,
+  computeKeepalivePingTokenSplit,
   DEFAULT_CACHE_TTL_SEC,
   DEFAULT_INPUT_PRICE_PER_1M,
   extractStepTokenUsage,
   MIN_CACHEABLE_CONTEXT_TOKENS,
-  resolveModelProfile
+  resolveModelProfile,
+  scheduleKeepAlivePings
 } from "./cache-analyzer.js";
+import { deduplicateTranscriptSteps, TTL_SAMPLE_MAX_SEC } from "./cache/usage-normalizer.js";
 
 const TTL_5M_SEC = 300;
 const TTL_1H_SEC = 3600;
+const TTL_IMPLICIT_MAX_CAP_SEC = 3600;
+const TTL_KEEPALIVE_STEP_RE = /\[agy-dart TTL(?:保活| Keepalive)(?:\s|\])/i;
 const COLD_COMPACT_WINDOW_RATIO = 0.30;
 const COLD_COMPACT_TARGET_RATIO = 0.25;
 const COLD_COMPACT_MAX_TOKENS = 25000;
 const EMPIRICAL_TTL_TRIGGER_RATIO = 1.1;
 const RECOMMEND_MIN_SAVINGS_RATIO = 0.01;
 const MAX_INLINE_SUMMARY_BYTES = 8800;
+const DEFAULT_KEEPALIVE_MIN_TOKENS = 60000;
+const DEFAULT_KEEPALIVE_TAIL_SEC = 1800;
+const DEFAULT_PING_OVERHEAD_TOKENS = 16;
+const DEFAULT_MAX_PINGS_PER_GAP = 24;
 
 export const CUTOFF_POLICY_SPECS = Object.freeze([
   {
@@ -149,6 +158,7 @@ function estimateTextTokens(text) {
 function extractStepTextPayload(step) {
   if (!step || typeof step !== "object") return "";
   if (typeof step.content === "string") return step.content;
+  if (typeof step.text === "string") return step.text;
   if (typeof step.output === "string") return step.output;
   if (typeof step.result === "string") return step.result;
   if (Array.isArray(step.content)) {
@@ -195,14 +205,18 @@ function calibrateSessionTtl(profile, maxWarmHitGapSec, hasExplicit1hWrite = fal
         : TTL_1H_SEC;
     return Math.max(profileTtl, floor);
   }
-  if (maxWarmHitGapSec === null || !(maxWarmHitGapSec > profileTtl * EMPIRICAL_TTL_TRIGGER_RATIO)) {
+  if (
+    maxWarmHitGapSec === null ||
+    maxWarmHitGapSec > TTL_SAMPLE_MAX_SEC ||
+    !(maxWarmHitGapSec > profileTtl * EMPIRICAL_TTL_TRIGGER_RATIO)
+  ) {
     return null;
   }
   const roundedFloor = Math.ceil(maxWarmHitGapSec / 60) * 60;
   if (isExtended1hTierModel) {
     return maxWarmHitGapSec <= TTL_1H_SEC ? TTL_1H_SEC : roundedFloor;
   }
-  return roundedFloor;
+  return Math.min(TTL_IMPLICIT_MAX_CAP_SEC, roundedFloor);
 }
 
 function parseOptions(options = {}) {
@@ -226,22 +240,65 @@ function parseOptions(options = {}) {
         ? opts.cacheWrite1hMultiplier
         : null,
     explicitInputPricePer1M:
-      Number.isFinite(opts.inputPricePer1M) && opts.inputPricePer1M > 0 ? opts.inputPricePer1M : null
+      Number.isFinite(opts.inputPricePer1M) && opts.inputPricePer1M > 0 ? opts.inputPricePer1M : null,
+    keepaliveMinTokens:
+      Number.isFinite(opts.keepaliveMinTokens) && opts.keepaliveMinTokens > 0
+        ? Math.max(MIN_CACHEABLE_CONTEXT_TOKENS, Math.floor(opts.keepaliveMinTokens))
+        : DEFAULT_KEEPALIVE_MIN_TOKENS,
+    keepaliveTailSec:
+      opts.keepaliveTailSec !== undefined &&
+      opts.keepaliveTailSec !== null &&
+      typeof opts.keepaliveTailSec !== "boolean" &&
+      Number.isFinite(Number(opts.keepaliveTailSec)) &&
+      Number(opts.keepaliveTailSec) >= 0
+        ? Math.floor(Number(opts.keepaliveTailSec))
+        : DEFAULT_KEEPALIVE_TAIL_SEC,
+    pingOverheadTokens:
+      opts.pingOverheadTokens !== undefined &&
+      opts.pingOverheadTokens !== null &&
+      typeof opts.pingOverheadTokens !== "boolean" &&
+      Number.isFinite(Number(opts.pingOverheadTokens)) &&
+      Number(opts.pingOverheadTokens) >= 0
+        ? Math.floor(Number(opts.pingOverheadTokens))
+        : DEFAULT_PING_OVERHEAD_TOKENS,
+    maxPingsPerGap:
+      Number.isFinite(opts.maxPingsPerGap) && opts.maxPingsPerGap >= 1
+        ? Math.min(1000, Math.floor(opts.maxPingsPerGap))
+        : DEFAULT_MAX_PINGS_PER_GAP,
+    nowMs: Number.isFinite(opts.nowMs) ? opts.nowMs : null
   };
+}
+
+function extractStepModelName(step) {
+  if (!step || typeof step !== "object") return "";
+  for (const cand of [
+    step.model,
+    step.model_config?.model,
+    step.modelConfig?.model,
+    step.config?.model,
+    step.metadata?.model
+  ]) {
+    if (typeof cand === "string" && cand.trim()) return cand.trim();
+  }
+  return "";
 }
 
 /**
  * Extract a read-only turn trace from a single session's step array without mutating inputs.
  */
-function extractSessionTrace(steps, parsedOpts) {
-  if (!Array.isArray(steps) || steps.length === 0) return null;
+function extractSessionTrace(rawSteps, parsedOpts) {
+  if (!Array.isArray(rawSteps) || rawSteps.length === 0) return null;
+  const { steps } = deduplicateTranscriptSteps(rawSteps);
+  if (steps.length === 0) return null;
 
   const turns = [];
   let transcriptMaxTokenLimit = null;
   let currentModel = "";
+  let activeConfigModel = "";
   let prevCtxTokens = 0;
   let prevModel = "";
   let prevPlannerMs = null;
+  let lastPlannerMs = null;
   let mediaLoadedSincePrev = false;
   let systemMsgSincePrev = false;
   let hasSeenPlanner = false;
@@ -256,6 +313,12 @@ function extractSessionTrace(steps, parsedOpts) {
     const step = steps[i];
     if (!step || typeof step !== "object") continue;
 
+    const stepType = typeof step.type === "string" ? step.type.toUpperCase() : "";
+    const stepModel = extractStepModelName(step);
+    if (stepModel && stepType !== "PLANNER_RESPONSE") {
+      activeConfigModel = stepModel;
+    }
+
     const stepLimit = readStepMaxTokenLimit(step);
     if (stepLimit !== null) {
       transcriptMaxTokenLimit = stepLimit;
@@ -265,12 +328,12 @@ function extractSessionTrace(steps, parsedOpts) {
       mediaLoadedSincePrev = true;
     }
 
-    const stepType = typeof step.type === "string" ? step.type.toUpperCase() : "";
-
     if (stepType === "SYSTEM_MESSAGE") {
       if (hasSeenPlanner) {
-        const msgText = typeof step.content === "string" ? step.content.trim() : "";
-        if (msgText.length > 0) systemMsgSincePrev = true;
+        const msgText = extractStepTextPayload(step).trim();
+        if (msgText.length > 0 && !TTL_KEEPALIVE_STEP_RE.test(msgText)) {
+          systemMsgSincePrev = true;
+        }
       }
       continue;
     }
@@ -283,21 +346,28 @@ function extractSessionTrace(steps, parsedOpts) {
 
     if (stepType !== "PLANNER_RESPONSE") continue;
 
-    const usage = extractStepTokenUsage(step);
+    const model = stepModel || activeConfigModel || "";
+    const usage = extractStepTokenUsage(step, { model: model || prevModel || currentModel });
     const tMs = parseTimeMs(step.created_at);
-    const model = typeof step.model === "string" ? step.model : "";
     const ctxTokens = usage.contextTokens;
 
     if (ctxTokens <= 0) {
-      if (!hasSeenPlanner && tMs !== null) hasSeenPlanner = true;
+      if (tMs !== null) {
+        lastPlannerMs = tMs;
+        if (!hasSeenPlanner) hasSeenPlanner = true;
+      }
       continue;
     }
 
     if (model) currentModel = model;
+    if (tMs !== null) lastPlannerMs = tMs;
     totalCacheCreationTokens += usage.cacheCreationTokens;
     totalCacheCreation1hTokens += usage.cacheCreation1hTokens;
 
-    const activeTurnProfile = resolveModelProfile(model || prevModel || currentModel);
+    const activeTurnProfile = resolveModelProfile(model || prevModel || currentModel, {
+      atMs: tMs ?? lastPlannerMs ?? parsedOpts.nowMs
+    });
+    const activeMinCacheable = activeTurnProfile.minCacheableTokens ?? MIN_CACHEABLE_CONTEXT_TOKENS;
     if (usage.cacheCreation1hTokens > 0) {
       seen1hWriteByProfile.set(activeTurnProfile.id, true);
     }
@@ -306,17 +376,40 @@ function extractSessionTrace(steps, parsedOpts) {
       hasSeenPlanner && tMs !== null && prevPlannerMs !== null && tMs >= prevPlannerMs
         ? Math.round((tMs - prevPlannerMs) / 1000)
         : null;
+    const deltaTokens = hasSeenPlanner ? ctxTokens - prevCtxTokens : ctxTokens;
+    const isCacheReported = Boolean(usage.cacheReadReported);
 
     let obsWasBust = false;
     let obsBustCause = null;
 
-    if (hasSeenPlanner && prevCtxTokens >= MIN_CACHEABLE_CONTEXT_TOKENS) {
+    if (hasSeenPlanner && prevCtxTokens >= activeMinCacheable && isCacheReported) {
       const retainedRatio = prevCtxTokens > 0 ? usage.cacheReadTokens / prevCtxTokens : 1;
-      const isBust = retainedRatio < BUST_DROP_RATIO || (prevCtxTokens >= 10000 && usage.cacheReadTokens === 0);
       const sameModel = !prevModel || !model || prevModel === model;
+      // Align with cache-analyzer.js: Gemini 4 implicit caching re-processes the trailing
+      // 2,050 tokens when a turn adds < 2,050 tokens; do not misclassify that as a cache bust.
+      const tailReprocessThreshold = activeTurnProfile.minTurnDeltaForFullCache || 0;
+      const isExpectedSmallDeltaTailReprocess =
+        tailReprocessThreshold > 0 &&
+        sameModel &&
+        !mediaLoadedSincePrev &&
+        !systemMsgSincePrev &&
+        ctxTokens >= prevCtxTokens &&
+        deltaTokens > 0 &&
+        deltaTokens < tailReprocessThreshold &&
+        usage.cacheReadTokens > 0 &&
+        prevCtxTokens - usage.cacheReadTokens <= tailReprocessThreshold + 256;
+      const isBust =
+        !isExpectedSmallDeltaTailReprocess &&
+        (retainedRatio < BUST_DROP_RATIO || (prevCtxTokens >= 10000 && usage.cacheReadTokens === 0));
 
       if (!isBust) {
-        if (retainedRatio >= BUST_DROP_RATIO && usage.cacheReadTokens > 0 && gapSec !== null && sameModel) {
+        if (
+          retainedRatio >= BUST_DROP_RATIO &&
+          usage.cacheReadTokens > 0 &&
+          gapSec !== null &&
+          gapSec <= TTL_SAMPLE_MAX_SEC &&
+          sameModel
+        ) {
           const prevProfileMax = maxWarmGapByProfile.get(activeTurnProfile.id);
           if (prevProfileMax === undefined || gapSec > prevProfileMax) {
             maxWarmGapByProfile.set(activeTurnProfile.id, gapSec);
@@ -355,9 +448,11 @@ function extractSessionTrace(steps, parsedOpts) {
       model: model || prevModel || "",
       prevModel,
       turnProfile: activeTurnProfile,
+      minCacheableTokens: activeMinCacheable,
       gapSec,
       ctxTokens,
       cacheReadTokens: usage.cacheReadTokens,
+      cacheReadReported: isCacheReported,
       cacheCreationTokens: usage.cacheCreationTokens,
       cacheCreation1hTokens: usage.cacheCreation1hTokens,
       uncachedTokens: usage.inputTokens,
@@ -378,7 +473,9 @@ function extractSessionTrace(steps, parsedOpts) {
 
   if (turns.length === 0) return null;
 
-  const matchedProfile = resolveModelProfile(currentModel);
+  const matchedProfile = resolveModelProfile(currentModel, {
+    atMs: lastPlannerMs ?? prevPlannerMs ?? parsedOpts.nowMs
+  });
   const windowTokens =
     parsedOpts.explicitWindowTokens ??
     parsedOpts.explicitMaxTokenLimit ??
@@ -446,6 +543,7 @@ function extractSessionTrace(steps, parsedOpts) {
 
   return {
     profile: matchedProfile,
+    minCacheableTokens: matchedProfile.minCacheableTokens ?? MIN_CACHEABLE_CONTEXT_TOKENS,
     model: currentModel || null,
     windowTokens,
     effectiveTtlSec,
@@ -521,20 +619,8 @@ function replayTtlPolicy(traces, parsedOpts, observedCostUsd, { id, label, ttlSe
   let maxWriteMultUsed = 1.0;
 
   for (const trace of traces) {
-    const rawPolicyWriteMult =
-      tier === "1h"
-        ? (parsedOpts.explicitWrite1hMultiplier ?? trace.longWriteMult)
-        : (parsedOpts.explicitWriteMultiplier ?? trace.baseWriteMult);
-    // When transcripts omit cache_creation_tokens, observed baseline bills uncached tokens at 1.0x.
-    // Measure incremental tier surcharge relative to `obsWriteMult` so replaying the already-calibrated
-    // observed TTL (whether 5m or empirically-calibrated 1h) yields 0% phantom cost bias.
-    if (rawPolicyWriteMult > maxWriteMultUsed) maxWriteMultUsed = rawPolicyWriteMult;
-
-    const isExplicitWriteModel =
-      trace.baseWriteMult > 1.0 || trace.longWriteMult > 1.0 || rawPolicyWriteMult > 1.0;
-
     let sessCached = 0;
-    let sessUncached = 0;
+    let sessReportedInput = 0;
     let sessWrite = 0;
     let sessCostRaw = 0;
     let prevSimCtx = 0;
@@ -542,20 +628,47 @@ function replayTtlPolicy(traces, parsedOpts, observedCostUsd, { id, label, ttlSe
     for (let idx = 0; idx < trace.turns.length; idx++) {
       const turn = trace.turns[idx];
       const simCtx = turn.ctxTokens;
+      const turnMinCacheable = turn.minCacheableTokens ?? trace.minCacheableTokens ?? MIN_CACHEABLE_CONTEXT_TOKENS;
+      const turnBaseWriteMult = turn.baseWriteMult ?? trace.baseWriteMult;
+      const turnLongWriteMult = turn.longWriteMult ?? trace.longWriteMult;
+      const tRawPolicyWrite =
+        tier === "1h"
+          ? (parsedOpts.explicitWrite1hMultiplier ?? turnLongWriteMult)
+          : (parsedOpts.explicitWriteMultiplier ?? turnBaseWriteMult);
+      const tObsWrite = turn.obsWriteMult ?? trace.obsWriteMult;
+      const turnIsExplicitWriteModel =
+        turnBaseWriteMult > 1.0 || turnLongWriteMult > 1.0 || tRawPolicyWrite > 1.0;
+      if (tRawPolicyWrite > maxWriteMultUsed) maxWriteMultUsed = tRawPolicyWrite;
+
+      if (turn.cacheReadReported === false) {
+        // Unreported cache-read telemetry: pass through cost without fabricating busts or polluting hit rate.
+        sessWrite += turn.cacheCreationTokens;
+        sessCostRaw += computeTokenCostUsd(
+          0,
+          turn.uncachedTokens,
+          turn.cacheCreationTokens,
+          turn.discountRate ?? trace.cacheDiscountRate,
+          tObsWrite,
+          turn.inputPricePer1M ?? trace.inputPricePer1M
+        );
+        prevSimCtx = simCtx;
+        continue;
+      }
+
       let simRead = 0;
       let simWrite = 0;
       let simUncached = 0;
 
-      if (idx === 0 || prevSimCtx < MIN_CACHEABLE_CONTEXT_TOKENS) {
+      if (idx === 0 || prevSimCtx < turnMinCacheable) {
         const isSmallGapExpired = idx > 0 && turn.gapSec !== null && turn.gapSec >= ttlSec;
         if (turn.cacheReadTokens > 0 && !isSmallGapExpired) {
           // Mid-conversation snippet or small-prefix warm read
           simRead = Math.min(turn.cacheReadTokens, simCtx);
           const newTokens = Math.max(0, simCtx - simRead);
-          if (isExplicitWriteModel && trace.hasExplicitCacheCreation) {
+          if (turnIsExplicitWriteModel && trace.hasExplicitCacheCreation) {
             simWrite = Math.min(turn.cacheCreationTokens, newTokens);
             simUncached = Math.max(0, newTokens - simWrite);
-          } else if (isExplicitWriteModel && newTokens > 0) {
+          } else if (turnIsExplicitWriteModel && newTokens > 0) {
             simWrite = newTokens;
             simUncached = 0;
           } else {
@@ -565,7 +678,7 @@ function replayTtlPolicy(traces, parsedOpts, observedCostUsd, { id, label, ttlSe
           // Cold start
           simRead = 0;
           const newTokens = simCtx;
-          if (isExplicitWriteModel && simCtx >= MIN_CACHEABLE_CONTEXT_TOKENS) {
+          if (turnIsExplicitWriteModel && simCtx >= turnMinCacheable) {
             if (trace.hasExplicitCacheCreation && turn.cacheCreationTokens > 0) {
               const tail = Math.min(turn.uncachedTokens, newTokens);
               simWrite = Math.max(0, newTokens - tail);
@@ -606,7 +719,7 @@ function replayTtlPolicy(traces, parsedOpts, observedCostUsd, { id, label, ttlSe
           totalWasted += Math.max(0, expectedReusable - simRead);
 
           const newTokens = Math.max(0, simCtx - simRead);
-          if (isExplicitWriteModel && simCtx >= MIN_CACHEABLE_CONTEXT_TOKENS) {
+          if (turnIsExplicitWriteModel && simCtx >= turnMinCacheable) {
             if (turn.obsWasBust && turn.cacheCreationTokens > 0) {
               const tail = Math.min(turn.uncachedTokens, newTokens);
               simWrite = Math.max(0, newTokens - tail);
@@ -629,7 +742,7 @@ function replayTtlPolicy(traces, parsedOpts, observedCostUsd, { id, label, ttlSe
             avoidedIdleBusts += 1;
             simRead = Math.min(prevSimCtx, simCtx);
             const newTokens = Math.max(0, simCtx - simRead);
-            if (isExplicitWriteModel) {
+            if (turnIsExplicitWriteModel) {
               if (trace.hasExplicitCacheCreation) {
                 const tail = Math.min(turn.uncachedTokens, newTokens);
                 simWrite = Math.max(0, newTokens - tail);
@@ -647,7 +760,7 @@ function replayTtlPolicy(traces, parsedOpts, observedCostUsd, { id, label, ttlSe
             }
             simRead = Math.min(turn.cacheReadTokens, simCtx);
             const newTokens = Math.max(0, simCtx - simRead);
-            if (isExplicitWriteModel) {
+            if (turnIsExplicitWriteModel) {
               if (trace.hasExplicitCacheCreation) {
                 simWrite = Math.min(turn.cacheCreationTokens, newTokens);
                 simUncached = Math.max(0, newTokens - simWrite);
@@ -664,15 +777,16 @@ function replayTtlPolicy(traces, parsedOpts, observedCostUsd, { id, label, ttlSe
 
       sessCached += simRead;
       sessWrite += simWrite;
-      sessUncached += simUncached;
-      const tRawPolicyWrite =
-        tier === "1h"
-          ? (parsedOpts.explicitWrite1hMultiplier ?? turn.longWriteMult ?? trace.longWriteMult)
-          : (parsedOpts.explicitWriteMultiplier ?? turn.baseWriteMult ?? trace.baseWriteMult);
-      const tObsWrite = turn.obsWriteMult ?? trace.obsWriteMult;
+      sessReportedInput += simRead + simUncached + simWrite;
+      // When transcripts omit cache_creation_tokens, observed baseline bills uncached tokens at 1.0x.
+      // Use the relative multiplier ratio `tRawPolicyWrite / tObsWrite` whenever `tObsWrite > 1.0` so
+      // replaying the observed tier stays 0% bias while preserving the real 5m (1.25x) vs 1h (2.0x)
+      // write fee differential in both directions (1.25/2.0 = 0.625x and 2.0/1.25 = 1.6x).
       const tPolicyWriteMult = trace.hasExplicitCacheCreation
         ? tRawPolicyWrite
-        : Math.max(1.0, 1.0 + (tRawPolicyWrite - tObsWrite));
+        : tObsWrite > 1.0
+          ? tRawPolicyWrite / tObsWrite
+          : Math.max(1.0, tRawPolicyWrite);
       sessCostRaw += computeTokenCostUsd(
         simRead,
         simUncached,
@@ -686,7 +800,7 @@ function replayTtlPolicy(traces, parsedOpts, observedCostUsd, { id, label, ttlSe
 
     totalCached += sessCached;
     totalWriteTokens += sessWrite;
-    totalInput += sessCached + sessUncached + sessWrite;
+    totalInput += sessReportedInput;
     totalCostUsd += roundUsd(sessCostRaw);
   }
 
@@ -745,8 +859,7 @@ function replayColdBoundaryCompactPolicy(traces, observedCostUsd) {
 
   for (const trace of traces) {
     let sessCached = 0;
-    let sessUncached = 0;
-    let sessWrite = 0;
+    let sessReportedInput = 0;
     let sessCostRaw = 0;
     let episodeReduction = 0;
     let prevSimCtx = 0;
@@ -804,7 +917,8 @@ function replayColdBoundaryCompactPolicy(traces, observedCostUsd) {
       } else {
         // Carry reduced context forward across subsequent turns in this episode
         simCtx = Math.max(0, turn.ctxTokens - episodeReduction);
-        if (idx > 0 && prevSimCtx >= MIN_CACHEABLE_CONTEXT_TOKENS) {
+        const turnMinCacheable = turn.minCacheableTokens ?? trace.minCacheableTokens ?? MIN_CACHEABLE_CONTEXT_TOKENS;
+        if (idx > 0 && prevSimCtx >= turnMinCacheable) {
           const retentionRatio =
             turn.prevCtxTokens > 0 ? Math.min(1, turn.cacheReadTokens / turn.prevCtxTokens) : 0;
           if (turn.obsWasBust) {
@@ -825,9 +939,10 @@ function replayColdBoundaryCompactPolicy(traces, observedCostUsd) {
         simUncached = split.simUncached;
       }
 
-      sessCached += simRead;
-      sessWrite += simWrite;
-      sessUncached += simUncached;
+      if (turn.cacheReadReported !== false) {
+        sessCached += simRead;
+        sessReportedInput += simRead + simUncached + simWrite;
+      }
       sessCostRaw += computeTokenCostUsd(
         simRead,
         simUncached,
@@ -840,7 +955,7 @@ function replayColdBoundaryCompactPolicy(traces, observedCostUsd) {
     }
 
     totalCached += sessCached;
-    totalInput += sessCached + sessUncached + sessWrite;
+    totalInput += sessReportedInput;
     totalCostUsd += roundUsd(sessCostRaw);
   }
 
@@ -882,8 +997,7 @@ function replayCutoffPolicy(traces, observedCostUsd, { id, label, cutoffBytes, s
 
   for (const trace of traces) {
     let sessCached = 0;
-    let sessUncached = 0;
-    let sessWrite = 0;
+    let sessReportedInput = 0;
     let sessCostRaw = 0;
     let cumulativeAvoided = 0;
     let prevSimCtx = 0;
@@ -955,9 +1069,10 @@ function replayCutoffPolicy(traces, observedCostUsd, { id, label, cutoffBytes, s
         }
       }
 
-      sessCached += simRead;
-      sessWrite += simWrite;
-      sessUncached += simUncached;
+      if (turn.cacheReadReported !== false) {
+        sessCached += simRead;
+        sessReportedInput += simRead + simUncached + simWrite;
+      }
       sessCostRaw += computeTokenCostUsd(
         simRead,
         simUncached,
@@ -970,7 +1085,7 @@ function replayCutoffPolicy(traces, observedCostUsd, { id, label, cutoffBytes, s
     }
 
     totalCached += sessCached;
-    totalInput += sessCached + sessUncached + sessWrite;
+    totalInput += sessReportedInput;
     totalCostUsd += roundUsd(sessCostRaw);
   }
 
@@ -998,6 +1113,216 @@ function replayCutoffPolicy(traces, observedCostUsd, { id, label, cutoffBytes, s
   });
 }
 
+/**
+ * Counterfactual Host/Proxy-Only Keep-Alive Policy Replay (`keepalive-1x` & `keepalive-unlimited`).
+ * Quantifies ping cache-read overhead, end-of-session walk-away waste, and apparent vs real-turn hit rates.
+ */
+function replayKeepAlivePolicy(traces, parsedOpts, observedCostUsd, { id, label, mode }) {
+  let totalCached = 0;
+  let totalInput = 0;
+  let userCached = 0;
+  let userInput = 0;
+  let totalBusts = 0;
+  let totalWasted = 0;
+  let totalCostUsd = 0;
+  let interTurnPings = 0;
+  let tailPings = 0;
+  let wastedPings = 0;
+  let avoidedIdleBusts = 0;
+  let cappedGapCount = 0;
+
+  for (const trace of traces) {
+    const pingIntervalSec = Math.max(60, Math.floor(trace.effectiveTtlSec * 0.85));
+    const isExplicitWriteModel = trace.baseWriteMult > 1.0 || trace.longWriteMult > 1.0;
+
+    let sessCached = 0;
+    let sessUncached = 0;
+    let sessWrite = 0;
+    let sessCostRaw = 0;
+    let prevSimCtx = 0;
+    let prevDiscountRate = trace.cacheDiscountRate;
+    let prevInputPricePer1M = trace.inputPricePer1M;
+    let prevObsWriteMult = trace.obsWriteMult;
+    let prevTailReprocessTokens = trace.profile?.minTurnDeltaForFullCache ?? 0;
+    const maxPings = mode === "1x" ? 1 : parsedOpts.maxPingsPerGap;
+
+    for (let idx = 0; idx < trace.turns.length; idx++) {
+      const turn = trace.turns[idx];
+      const simCtx = turn.ctxTokens;
+      const sameModel = !turn.prevModel || !turn.model || turn.model === turn.prevModel;
+      const isCompaction = turn.obsBustCause === "compaction_or_truncation";
+      const isNonTtlObsBust =
+        turn.obsWasBust &&
+        turn.obsBustCause !== "ttl_idle_expiry" &&
+        sameModel &&
+        !isCompaction;
+
+      let bridgedByKeepAlive = false;
+
+      if (
+        idx > 0 &&
+        prevSimCtx >= parsedOpts.keepaliveMinTokens &&
+        turn.gapSec !== null &&
+        turn.gapSec >= pingIntervalSec
+      ) {
+        const schedule = scheduleKeepAlivePings(turn.gapSec, { pingIntervalSec, maxPings });
+        if (schedule.pings > 0) {
+          if (mode !== "1x" && schedule.capped) {
+            cappedGapCount += 1;
+          }
+          const pingDiscount = prevDiscountRate ?? turn.discountRate ?? trace.cacheDiscountRate;
+          const pingPrice = prevInputPricePer1M ?? turn.inputPricePer1M ?? trace.inputPricePer1M;
+          const pingWriteMult = prevObsWriteMult ?? turn.obsWriteMult ?? trace.obsWriteMult;
+          const split = computeKeepalivePingTokenSplit(prevSimCtx, {
+            pingOverheadTokens: parsedOpts.pingOverheadTokens,
+            tailReprocessTokens: prevTailReprocessTokens
+          });
+          interTurnPings += schedule.pings;
+          const pingRead = split.cachedReadTokens * schedule.pings;
+          const pingUncached = split.uncachedTokens * schedule.pings;
+          sessCached += pingRead;
+          sessUncached += pingUncached;
+          sessCostRaw += computeTokenCostUsd(
+            pingRead,
+            pingUncached,
+            0,
+            pingDiscount,
+            pingWriteMult,
+            pingPrice
+          );
+          const maxReachableSec = schedule.pings * pingIntervalSec + trace.effectiveTtlSec;
+          if (
+            sameModel &&
+            !isCompaction &&
+            turn.gapSec >= trace.effectiveTtlSec &&
+            turn.gapSec < maxReachableSec &&
+            !isNonTtlObsBust
+          ) {
+            bridgedByKeepAlive = true;
+            if (turn.obsWasBust && turn.obsBustCause === "ttl_idle_expiry") {
+              avoidedIdleBusts += 1;
+            }
+          } else {
+            wastedPings += schedule.pings;
+          }
+        }
+      }
+
+      let simRead = 0;
+      let simWrite = 0;
+      let simUncached = 0;
+
+      if (bridgedByKeepAlive) {
+        simRead = Math.min(prevSimCtx, simCtx);
+        const newTokens = Math.max(0, simCtx - simRead);
+        if (isExplicitWriteModel) {
+          if (trace.hasExplicitCacheCreation) {
+            const tail = Math.min(turn.uncachedTokens, newTokens);
+            simWrite = Math.max(0, newTokens - tail);
+            simUncached = tail;
+          } else {
+            simWrite = newTokens;
+            simUncached = 0;
+          }
+        } else {
+          simWrite = 0;
+          simUncached = newTokens;
+        }
+      } else {
+        simRead = turn.cacheReadTokens;
+        simWrite = turn.cacheCreationTokens;
+        simUncached = turn.uncachedTokens;
+        if (turn.obsWasBust) {
+          totalBusts += 1;
+          totalWasted += Math.max(0, Math.min(turn.prevCtxTokens, turn.ctxTokens) - turn.cacheReadTokens);
+        }
+      }
+
+      userCached += simRead;
+      userInput += simRead + simWrite + simUncached;
+      sessCached += simRead;
+      sessWrite += simWrite;
+      sessUncached += simUncached;
+      const tDiscount = turn.discountRate ?? trace.cacheDiscountRate;
+      const tWriteMult = turn.obsWriteMult ?? trace.obsWriteMult;
+      const tPrice = turn.inputPricePer1M ?? trace.inputPricePer1M;
+      sessCostRaw += computeTokenCostUsd(simRead, simUncached, simWrite, tDiscount, tWriteMult, tPrice);
+
+      prevSimCtx = simCtx;
+      prevDiscountRate = tDiscount;
+      prevObsWriteMult = tWriteMult;
+      prevInputPricePer1M = tPrice;
+      prevTailReprocessTokens = turn.turnProfile?.minTurnDeltaForFullCache ?? trace.profile?.minTurnDeltaForFullCache ?? 0;
+    }
+
+    const lastTurn = trace.turns[trace.turns.length - 1];
+    if (
+      lastTurn &&
+      lastTurn.ctxTokens >= parsedOpts.keepaliveMinTokens &&
+      parsedOpts.keepaliveTailSec > 0
+    ) {
+      const tailSchedule = scheduleKeepAlivePings(parsedOpts.keepaliveTailSec, { pingIntervalSec, maxPings });
+      const nTail = tailSchedule.pings;
+      if (nTail > 0) {
+        tailPings += nTail;
+        wastedPings += nTail;
+        const split = computeKeepalivePingTokenSplit(lastTurn.ctxTokens, {
+          pingOverheadTokens: parsedOpts.pingOverheadTokens,
+          tailReprocessTokens: prevTailReprocessTokens
+        });
+        const pingRead = split.cachedReadTokens * nTail;
+        const pingUncached = split.uncachedTokens * nTail;
+        sessCached += pingRead;
+        sessUncached += pingUncached;
+        sessCostRaw += computeTokenCostUsd(
+          pingRead,
+          pingUncached,
+          0,
+          prevDiscountRate,
+          prevObsWriteMult,
+          prevInputPricePer1M
+        );
+      }
+    }
+
+    totalCached += sessCached;
+    totalInput += sessCached + sessUncached + sessWrite;
+    totalCostUsd += roundUsd(sessCostRaw);
+  }
+
+  const keepalivePings = interTurnPings + tailPings;
+  const userTurnHitRate = userInput > 0 ? roundRate(userCached / userInput) : 0;
+  let notes;
+  if (traces.length === 0) {
+    notes = "Host/proxy-only (excl. out/thinking); no usage turns to replay.";
+  } else {
+    const capSuffix =
+      cappedGapCount > 0 ? `, ${cappedGapCount} gap(s) capped at ${parsedOpts.maxPingsPerGap}x` : "";
+    notes = `Host/proxy-only (excl. out/thinking); ${keepalivePings} ping(s) (${wastedPings} wasted), avoids ${avoidedIdleBusts} idle bust(s), real-turn hit ${(userTurnHitRate * 100).toFixed(1)}%${capSuffix}.`;
+  }
+
+  return {
+    ...buildPolicyResult({
+      id,
+      label,
+      cachedTokens: totalCached,
+      totalInputTokens: totalInput,
+      busts: totalBusts,
+      wastedTokens: totalWasted,
+      costUsd: totalCostUsd,
+      observedCostUsd,
+      notes
+    }),
+    hypothetical: true,
+    userTurnHitRate,
+    keepalivePings,
+    interTurnPings,
+    tailPings,
+    wastedPings,
+    avoidedIdleBusts
+  };
+}
+
 function selectRecommendation(policies, observedDiag, traces = []) {
   const obsPolicy = policies.find((p) => p.id === "observed");
   const ttl5m = policies.find((p) => p.id === "ttl-5m");
@@ -1015,7 +1340,7 @@ function selectRecommendation(policies, observedDiag, traces = []) {
   }
 
   const qualifying = policies
-    .filter((p) => p.id !== "observed")
+    .filter((p) => p.id !== "observed" && !p.hypothetical)
     .filter((p) => (obsCost - p.projectedInputCostUsd) / obsCost >= RECOMMEND_MIN_SAVINGS_RATIO)
     .sort((a, b) => {
       const diff = a.projectedInputCostUsd - b.projectedInputCostUsd;
@@ -1040,7 +1365,11 @@ function selectRecommendation(policies, observedDiag, traces = []) {
     );
   }
 
-  const hasExtendedWriteSurcharge = traces.some((t) => t.longWriteMult > t.baseWriteMult);
+  const hasExtendedWriteSurcharge = traces.some(
+    (t) =>
+      t.longWriteMult > t.baseWriteMult ||
+      (Array.isArray(t.turns) && t.turns.some((turn) => (turn.longWriteMult ?? 1) > (turn.baseWriteMult ?? 1)))
+  );
   if (ttl5m && ttl1h) {
     const ttlDiff = roundUsd(ttl1h.projectedInputCostUsd - ttl5m.projectedInputCostUsd);
     if (ttlDiff < -0.0005) {
@@ -1080,6 +1409,21 @@ function selectRecommendation(policies, observedDiag, traces = []) {
     }
   }
 
+  const keepUnlim = policies.find((p) => p.id === "keepalive-unlimited");
+  if (keepUnlim && obsPolicy && keepUnlim.projectedHitRate > obsPolicy.projectedHitRate) {
+    if (keepUnlim.projectedInputCostUsd > obsCost + 0.0005) {
+      const extraUsd = roundUsd(keepUnlim.projectedInputCostUsd - obsCost);
+      parts.push(
+        `Counterfactual \`keepalive-unlimited\` inflates apparent hit rate to ${(keepUnlim.projectedHitRate * 100).toFixed(1)}% (real-turn ${(keepUnlim.userTurnHitRate * 100).toFixed(1)}%), but ${keepUnlim.keepalivePings} auto-ping(s) (${keepUnlim.wastedPings} wasted) cost +${formatUsd(extraUsd)} over observed baseline.`
+      );
+    } else if (coldCompact && keepUnlim.projectedInputCostUsd > coldCompact.projectedInputCostUsd + 0.0005) {
+      const extraVsCompact = roundUsd(keepUnlim.projectedInputCostUsd - coldCompact.projectedInputCostUsd);
+      parts.push(
+        `Counterfactual \`keepalive-unlimited\` reaches ${(keepUnlim.projectedHitRate * 100).toFixed(1)}% apparent hit rate via ${keepUnlim.keepalivePings} ping(s) (${keepUnlim.wastedPings} wasted), costing +${formatUsd(extraVsCompact)} more than \`cold-boundary-compact\`.`
+      );
+    }
+  }
+
   return {
     recommendedPolicy: winner.id,
     rationale: parts.join(" ")
@@ -1107,10 +1451,11 @@ export function simulateCachePolicies(sessions, options = {}) {
   }
 
   const observedCostUsd = roundUsd(observedDiag.estimatedInputCostUsd || 0);
-  const observedTotalInput =
-    (observedDiag.cachedTokensTotal || 0) +
-    (observedDiag.uncachedInputTokensTotal || 0) +
-    (observedDiag.cacheCreationTokensTotal || 0);
+  const observedTotalInput = Number.isFinite(observedDiag.reportedInputTokensTotal)
+    ? observedDiag.reportedInputTokensTotal
+    : (observedDiag.cachedTokensTotal || 0) +
+      (observedDiag.uncachedInputTokensTotal || 0) +
+      (observedDiag.cacheCreationTokensTotal || 0);
 
   const observedNotes =
     observedDiag.turnsWithUsage > 0
@@ -1149,12 +1494,26 @@ export function simulateCachePolicies(sessions, options = {}) {
     replayCutoffPolicy(traces, observedCostUsd, spec)
   );
 
+  const keepalive1xPolicy = replayKeepAlivePolicy(traces, parsedOpts, observedCostUsd, {
+    id: "keepalive-1x",
+    label: "Keep-Alive (1x Capped)",
+    mode: "1x"
+  });
+
+  const keepaliveUnlimitedPolicy = replayKeepAlivePolicy(traces, parsedOpts, observedCostUsd, {
+    id: "keepalive-unlimited",
+    label: "Keep-Alive (Unlimited Auto)",
+    mode: "unlimited"
+  });
+
   const policies = [
     observedPolicy,
     ttl5mPolicy,
     ttl1hPolicy,
     coldCompactPolicy,
-    ...cutoffPolicies
+    ...cutoffPolicies,
+    keepalive1xPolicy,
+    keepaliveUnlimitedPolicy
   ];
 
   const { recommendedPolicy, rationale } = selectRecommendation(policies, observedDiag, traces);
@@ -1208,7 +1567,7 @@ export function formatSimulationMarkdown(report) {
   ];
 
   for (const p of policies) {
-    const marker = p.id === recommendedPolicy ? " **(rec)**" : "";
+    const marker = p.id === recommendedPolicy ? " **(rec)**" : p.hypothetical ? " *(sim-only)*" : "";
     let deltaCell;
     if (p.id === "observed") {
       deltaCell = "baseline";

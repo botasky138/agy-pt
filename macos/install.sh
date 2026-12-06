@@ -315,7 +315,7 @@ if [ -z "$DETECTED_HANS" ]; then
 fi
 
 DST_HANS_OVERLAY="$TARGET_DIR/hans-base-overlay.js"
-HANS_OVERLAY_URL="https://raw.githubusercontent.com/yuexps/Antigravity-Hans/main/antigravity-hans-overlay.js"
+HANS_OVERLAY_URL="https://raw.githubusercontent.com/yuexps/Antigravity-Hans/main/resources/antigravity-hans-overlay.js"
 
 validate_hans_overlay_file() {
   local f="$1"
@@ -439,8 +439,8 @@ EOF
     /usr/bin/plutil -replace CFBundleDisplayName -string "$WRAPPER_NAME" "$WRAPPER_APP/Contents/Info.plist"
     /usr/bin/plutil -replace CFBundleName -string "$WRAPPER_NAME" "$WRAPPER_APP/Contents/Info.plist"
     /usr/bin/plutil -replace CFBundleIdentifier -string "$WRAPPER_BUNDLE_ID" "$WRAPPER_APP/Contents/Info.plist"
-    /usr/bin/plutil -replace CFBundleShortVersionString -string "3.4.0" "$WRAPPER_APP/Contents/Info.plist"
-    /usr/bin/plutil -replace CFBundleVersion -string "340" "$WRAPPER_APP/Contents/Info.plist"
+    /usr/bin/plutil -replace CFBundleShortVersionString -string "3.4.1" "$WRAPPER_APP/Contents/Info.plist"
+    /usr/bin/plutil -replace CFBundleVersion -string "341" "$WRAPPER_APP/Contents/Info.plist"
     /usr/bin/plutil -replace LSUIElement -bool true "$WRAPPER_APP/Contents/Info.plist"
   else
     mkdir -p "$WRAPPER_APP/Contents/MacOS" "$WRAPPER_APP/Contents/Resources"
@@ -471,9 +471,9 @@ EOF
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>3.4.0</string>
+  <string>3.4.1</string>
   <key>CFBundleVersion</key>
-  <string>340</string>
+  <string>341</string>
   <key>LSMinimumSystemVersion</key>
   <string>12.0</string>
   <key>LSUIElement</key>

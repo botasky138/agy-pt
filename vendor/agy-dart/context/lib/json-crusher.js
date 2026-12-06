@@ -6,6 +6,8 @@
  * with original indices while strictly honoring UTF-8 byte budgets (CJK-safe).
  */
 
+import { truncateUtf8Safe } from "./stable-json.js";
+
 const MAX_PARSE_CHARS = 20 * 1024 * 1024; // 20 MB defensive guard
 const MIN_JSONL_LINES = 5;
 
@@ -22,21 +24,6 @@ const BENIGN_ERR_RE =
 
 function utf8Bytes(str) {
   return Buffer.byteLength(str, "utf8");
-}
-
-/** Truncate string strictly to <= maxBytes UTF-8 bytes without splitting multi-byte chars or surrogates */
-function truncateUtf8Safe(text, maxBytes) {
-  if (!text || maxBytes <= 0) return "";
-  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
-  let sliced = Buffer.from(text, "utf8").subarray(0, maxBytes).toString("utf8");
-  sliced = sliced.replace(/\uFFFD+$/, "");
-  if (sliced.length > 0) {
-    const last = sliced.charCodeAt(sliced.length - 1);
-    if (last >= 0xd800 && last <= 0xdbff) {
-      sliced = sliced.slice(0, -1);
-    }
-  }
-  return sliced;
 }
 
 function valueType(v) {
@@ -673,7 +660,9 @@ export function smartCrushJson(
     sourceId = null,
     headItems = 3,
     tailItems = 2,
-    maxAnomalyItems = 5
+    maxAnomalyItems = 5,
+    captureTruncated = false,
+    emittedRawBytes = null
   } = {}
 ) {
   const input = typeof text === "string" ? text : "";
@@ -717,8 +706,14 @@ export function smartCrushJson(
   const safeTail = Math.max(0, Number.isFinite(tailItems) ? Math.floor(tailItems) : 2);
   const safeAnom = Math.max(0, Number.isFinite(maxAnomalyItems) ? Math.floor(maxAnomalyItems) : 5);
 
+  const totalEmittedBytes =
+    Number.isFinite(Number(emittedRawBytes)) && Number(emittedRawBytes) > rawBytes
+      ? Math.floor(Number(emittedRawBytes))
+      : rawBytes;
   const hint = sourceId
-    ? `Full raw ${parsed.format.toUpperCase()} (${rawBytes}B) indexed as ${sourceId}. Query via ctx_search(queries: [...], sourceId: "${sourceId}").`
+    ? captureTruncated
+      ? `Output exceeded capture limit; only first ${rawBytes}B of ${totalEmittedBytes}B captured/indexed as ${sourceId} (tail truncated). Query captured prefix via ctx_search(queries: [...], sourceId: "${sourceId}").`
+      : `Full raw ${parsed.format.toUpperCase()} (${rawBytes}B) indexed as ${sourceId}. Query via ctx_search(queries: [...], sourceId: "${sourceId}").`
     : null;
 
   const profiles = [

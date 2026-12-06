@@ -16,6 +16,7 @@ import {
   SNIPPET_MAX_BYTES,
   STATE_BUDGET,
   SchemaMethods,
+  extractShortCjkQueryTerms,
   getDefaultDbPath,
   sanitizeFtsQuery,
   sanitizeTrigramQuery,
@@ -24,24 +25,53 @@ import {
 import { FtsMethods } from "./store/fts.js";
 import { CheckpointMethods } from "./store/checkpoints.js";
 import { ReadMethods } from "./store/reads.js";
-import { SettingsMaintenanceMethods } from "./store/settings-maintenance.js";
+import {
+  CACHE_AUDIT_PASSED_META_KEY,
+  HANDOFF_GREETING_CUSTOM_MAX_CHARS,
+  HANDOFF_GREETING_META_KEY,
+  HANDOFF_GREETING_MODES,
+  SESSION_WORKSPACE_PREFIX,
+  STAR_PROMPT_META_KEY,
+  STAR_PROMPT_MIN_SAVED_BYTES,
+  STAR_PROMPT_MIN_SESSIONS,
+  STAR_PROMPT_STATES,
+  STAR_PROMPT_TERMINAL_STATES,
+  SettingsMaintenanceMethods,
+  normalizeHandoffGreetingPref,
+  normalizeStarPromptState,
+  sanitizeHandoffGreetingCustom
+} from "./store/settings-maintenance.js";
 
 export {
+  CACHE_AUDIT_PASSED_META_KEY,
   DEFAULT_ACTIVE_CATEGORIES,
   DEFAULT_CUTOFF_BYTES,
   DEFAULT_EXEMPT_EXTENSIONS,
   DEFAULT_FILE_READ_MAX_AGE_MS,
   FILE_CATEGORIES,
+  HANDOFF_GREETING_CUSTOM_MAX_CHARS,
+  HANDOFF_GREETING_META_KEY,
+  HANDOFF_GREETING_MODES,
   MAX_CHUNK_BYTES,
   MAX_OUTLINE_CACHE_DB_ENTRIES,
   MAX_OUTLINE_JSON_BYTES,
   MAX_SNAPSHOTS_PER_SESSION,
   MAX_SNAPSHOT_BYTES,
   RRF_K,
+  SESSION_WORKSPACE_PREFIX,
   SNIPPET_MAX_BYTES,
+  STAR_PROMPT_META_KEY,
+  STAR_PROMPT_MIN_SAVED_BYTES,
+  STAR_PROMPT_MIN_SESSIONS,
+  STAR_PROMPT_STATES,
+  STAR_PROMPT_TERMINAL_STATES,
   STATE_BUDGET,
+  extractShortCjkQueryTerms,
   getDefaultDbPath,
+  normalizeHandoffGreetingPref,
+  normalizeStarPromptState,
   sanitizeFtsQuery,
+  sanitizeHandoffGreetingCustom,
   sanitizeTrigramQuery,
   truncateUtf8Bytes
 };
@@ -87,6 +117,7 @@ export class ContextModeStore {
           ? 500
           : 0;
     this._hookBusyAborted = false;
+    this._writeTxDepth = 0;
     this.db = null;
     this.sourceCounter = 0;
   }
@@ -133,6 +164,7 @@ export class ContextModeStore {
       }
       this.db = null;
     }
+    this._writeTxDepth = 0;
   }
 
   /** Retry helper for transient SQLITE_BUSY / database-locked contention across parallel hooks */
@@ -173,10 +205,37 @@ export class ContextModeStore {
     throw lastErr;
   }
 
-  /** Execute a multi-statement write inside a single IMMEDIATE transaction with busy retry */
+  /** Execute a single write statement with busy retry when outside an active transaction */
+  _runWriteOp(fn, maxAttempts = null) {
+    if (this._writeTxDepth > 0 || this.db?.isTransaction === true) {
+      return fn();
+    }
+    return this._withBusyRetry(fn, maxAttempts);
+  }
+
+  /** Execute a multi-statement write inside a re-entrant IMMEDIATE transaction (SAVEPOINT when nested) with busy retry */
   _withWriteTx(fn, maxAttempts = null) {
+    if (this._writeTxDepth > 0 || this.db?.isTransaction === true) {
+      const sp = `sp_agy_${this._writeTxDepth + 1}`;
+      this.db.exec(`SAVEPOINT ${sp}`);
+      this._writeTxDepth += 1;
+      try {
+        const res = fn();
+        this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+        return res;
+      } catch (err) {
+        try {
+          this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+          this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+        } catch {}
+        throw err;
+      } finally {
+        this._writeTxDepth -= 1;
+      }
+    }
     return this._withBusyRetry(() => {
       this.db.exec("BEGIN IMMEDIATE");
+      this._writeTxDepth += 1;
       try {
         const res = fn();
         this.db.exec("COMMIT");
@@ -186,6 +245,8 @@ export class ContextModeStore {
           this.db.exec("ROLLBACK");
         } catch {}
         throw err;
+      } finally {
+        this._writeTxDepth -= 1;
       }
     }, maxAttempts);
   }

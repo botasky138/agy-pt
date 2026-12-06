@@ -111,6 +111,13 @@ export function parseTranscriptTelemetry(jsonlText, options = {}) {
   let lastTps = 0;
   let prevStepCreatedAtMs = null;
 
+  let compactionCount = 0;
+  let justCompacted = false;
+  let lastCompactedAtMs = null;
+  let lastStepAtMs = null;
+  let lastStepType = "";
+  let pendingToolCalls = 0;
+
   for (const rawLine of lines) {
     const line = rawLine.trim();
     if (!line || line[0] !== "{") continue;
@@ -123,7 +130,21 @@ export function parseTranscriptTelemetry(jsonlText, options = {}) {
     if (!obj || typeof obj !== "object") continue;
 
     const createdMs = parseIsoMs(obj.created_at ?? obj.timestamp ?? obj.ts);
-    const isPlanner = obj.type === "PLANNER_RESPONSE";
+    const stepType = typeof obj.type === "string" ? obj.type.trim() : "";
+    const isPlanner = stepType === "PLANNER_RESPONSE";
+    const stepKindRaw = String(obj.kind ?? obj.request_kind ?? obj.purpose ?? "").trim();
+    const isCompaction =
+      stepType === "CHECKPOINT" ||
+      stepType === "COMPACTION" ||
+      Boolean(obj.is_compaction || obj.compaction || obj.isCompaction) ||
+      /^compact/i.test(stepKindRaw);
+
+    if (createdMs !== null) {
+      lastStepAtMs = createdMs;
+    }
+    if (stepType) {
+      lastStepType = stepType;
+    }
 
     const inp = toNonNegNum(
       obj.input_tokens ?? obj.usage?.input_tokens ?? obj.usageMetadata?.promptTokenCount
@@ -136,12 +157,15 @@ export function parseTranscriptTelemetry(jsonlText, options = {}) {
       obj.output_tokens ?? obj.usage?.output_tokens ?? obj.usageMetadata?.candidatesTokenCount
     );
 
-    const hasUsage = isPlanner && (inp > 0 || cacheRead > 0 || cacheCreate > 0 || out > 0);
-    if (hasUsage) {
-      turns += 1;
-      if (typeof obj.model === "string" && obj.model.trim()) {
-        lastModel = obj.model.trim();
+    if (isCompaction) {
+      compactionCount += 1;
+      justCompacted = true;
+      if (createdMs !== null) {
+        lastCompactedAtMs = createdMs;
       }
+      warmInputSum = 0;
+      warmCacheReadSum = 0;
+      pendingToolCalls = 0;
       const ctx = inp + cacheRead + cacheCreate;
       if (ctx > 0) {
         currentContextTokens = ctx;
@@ -149,38 +173,64 @@ export function parseTranscriptTelemetry(jsonlText, options = {}) {
       totalInputTokens += inp + cacheCreate;
       totalCacheReadTokens += cacheRead;
       totalOutputTokens += out;
+    } else {
+      const hasUsage = isPlanner && (inp > 0 || cacheRead > 0 || cacheCreate > 0 || out > 0);
+      if (hasUsage) {
+        turns += 1;
+        justCompacted = false;
+        if (typeof obj.model === "string" && obj.model.trim()) {
+          lastModel = obj.model.trim();
+        }
+        const ctx = inp + cacheRead + cacheCreate;
+        if (ctx > 0) {
+          currentContextTokens = ctx;
+        }
+        totalInputTokens += inp + cacheCreate;
+        totalCacheReadTokens += cacheRead;
+        totalOutputTokens += out;
 
-      if (turns > 1 || cacheRead > 0) {
-        warmInputSum += inp + cacheCreate;
-        warmCacheReadSum += cacheRead;
-      }
-      if (createdMs !== null) {
-        lastTurnAtMs = createdMs;
-      }
+        if (turns > 1 || cacheRead > 0) {
+          warmInputSum += inp + cacheCreate;
+          warmCacheReadSum += cacheRead;
+        }
+        if (createdMs !== null) {
+          lastTurnAtMs = createdMs;
+        }
 
-      if (out > 0 && createdMs !== null && prevStepCreatedAtMs !== null) {
-        const diffSec = (createdMs - prevStepCreatedAtMs) / 1000;
-        if (diffSec >= 1 && diffSec <= 600) {
-          const dur = diffSec;
-          tpsOutSum += out;
-          tpsDurSum += dur;
-          lastOutputTokens = out;
-          lastDurationSec = round2(dur);
-          lastTps = round1(out / dur);
-        } else if (lastOutputTokens === 0) {
+        if (out > 0 && createdMs !== null && prevStepCreatedAtMs !== null) {
+          const diffSec = (createdMs - prevStepCreatedAtMs) / 1000;
+          if (diffSec >= 1 && diffSec <= 600) {
+            const dur = diffSec;
+            tpsOutSum += out;
+            tpsDurSum += dur;
+            lastOutputTokens = out;
+            lastDurationSec = round2(dur);
+            lastTps = round1(out / dur);
+          } else if (lastOutputTokens === 0) {
+            lastOutputTokens = out;
+          }
+        } else if (out > 0 && lastOutputTokens === 0) {
           lastOutputTokens = out;
         }
-      } else if (out > 0 && lastOutputTokens === 0) {
-        lastOutputTokens = out;
+      } else if (typeof obj.model === "string" && obj.model.trim() && !lastModel) {
+        lastModel = obj.model.trim();
       }
-    } else if (typeof obj.model === "string" && obj.model.trim() && !lastModel) {
-      lastModel = obj.model.trim();
+
+      if (isPlanner) {
+        pendingToolCalls = Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0 ? obj.tool_calls.length : 0;
+      } else if (stepType === "GENERIC") {
+        pendingToolCalls = Math.max(0, pendingToolCalls - 1);
+      } else if (stepType === "USER_INPUT") {
+        pendingToolCalls = 0;
+      }
     }
 
     if (createdMs !== null) {
       prevStepCreatedAtMs = createdMs;
     }
   }
+
+  const awaitingToolResult = pendingToolCalls > 0;
 
   const profile = resolveModelProfileInfo(lastModel);
   const windowTokens = profile.windowTokens;
@@ -204,19 +254,21 @@ export function parseTranscriptTelemetry(jsonlText, options = {}) {
 
   const idleSec = lastTurnAtMs !== null ? Math.max(0, Math.round((nowMs - lastTurnAtMs) / 1000)) : null;
   let cacheTemperature = "cold";
-  if (currentContextTokens >= 4000 && idleSec !== null) {
+  if (!justCompacted && currentContextTokens >= 4000 && idleSec !== null) {
     if (idleSec < 60) cacheTemperature = "hot";
     else if (idleSec < ttlSec) cacheTemperature = "warm";
     else cacheTemperature = "cold";
   }
 
   let compactAdvice = "none";
-  if (currentContextTokens >= criticalTokens) {
-    compactAdvice = "critical_compact";
-  } else if (cacheTemperature === "cold" && currentContextTokens >= coldCompactTokens) {
-    compactAdvice = "opportunistic_cold_compact";
-  } else if (cacheTemperature !== "cold" && weightedHitRate >= 0.85 && currentContextTokens >= delayHotMinTokens) {
-    compactAdvice = "delay_hot_cache";
+  if (!justCompacted) {
+    if (currentContextTokens >= criticalTokens) {
+      compactAdvice = "critical_compact";
+    } else if (cacheTemperature === "cold" && currentContextTokens >= coldCompactTokens) {
+      compactAdvice = "opportunistic_cold_compact";
+    } else if (cacheTemperature !== "cold" && weightedHitRate >= 0.85 && currentContextTokens >= delayHotMinTokens) {
+      compactAdvice = "delay_hot_cache";
+    }
   }
 
   return {
@@ -243,6 +295,13 @@ export function parseTranscriptTelemetry(jsonlText, options = {}) {
     idleSec,
     cacheTemperature,
     compactAdvice,
+    compactionCount,
+    justCompacted,
+    lastCompactedAtMs,
+    lastStepAtMs,
+    lastStepType,
+    pendingToolCalls,
+    awaitingToolResult,
     updatedAtMs: nowMs
   };
 }

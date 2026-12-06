@@ -1,8 +1,22 @@
 // agy-fast SessionStart Hook (bundled zero-dependency ESM)
 
 // src/utils/snapshot.ts
-import { promises as fs } from "node:fs";
+import fsSync, { promises as fs } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const NOOP_ANTIGRAVITY_IGNORE = Object.freeze({
+  hasRules: false,
+  ignoreFilePath: null,
+  fingerprint: "",
+  isIgnored: () => false
+});
+let loadAntigravityIgnore = () => NOOP_ANTIGRAVITY_IGNORE;
+try {
+  ({ loadAntigravityIgnore } = await import("../context/lib/ignore-rules.js"));
+} catch {
+  // Fail-open when fast/session-start.mjs runs from a standalone isolated copy
+}
 
 // src/utils/exec-utils.ts
 import { spawn } from "node:child_process";
@@ -183,29 +197,49 @@ var DEFAULT_IGNORE_DIRS = /* @__PURE__ */ new Set([
 ]);
 
 // src/utils/snapshot.ts
+var SAFE_GIT_CONFIG_ARGS = Object.freeze([
+  "--no-optional-locks",
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.hooksPath=",
+  "-c",
+  "diff.external=",
+  "-c",
+  "gpg.program=false",
+  "-c",
+  "gpg.openpgp.program=false",
+  "-c",
+  "gpg.ssh.program=false",
+  "-c",
+  "gpg.x509.program=false"
+]);
 async function getGitSummary(workspaceDir, timeoutMs) {
-  const [branchRes, symRefRes, statusRes, logRes] = await Promise.all([
-    execBinaryAsync("git", ["--no-optional-locks", "rev-parse", "--abbrev-ref", "HEAD"], {
+  const [branchRes, statusRes, logRes] = await Promise.all([
+    execBinaryAsync("git", [...SAFE_GIT_CONFIG_ARGS, "rev-parse", "--abbrev-ref", "HEAD"], {
       cwd: workspaceDir,
       timeoutMs,
       maxOutputBytes: 4096
     }),
-    execBinaryAsync("git", ["--no-optional-locks", "symbolic-ref", "--short", "HEAD"], {
-      cwd: workspaceDir,
-      timeoutMs,
-      maxOutputBytes: 4096
-    }),
-    execBinaryAsync("git", ["--no-optional-locks", "status", "--porcelain=v1"], {
+    execBinaryAsync("git", [...SAFE_GIT_CONFIG_ARGS, "status", "--porcelain=v1"], {
       cwd: workspaceDir,
       timeoutMs,
       maxOutputBytes: 32768
     }),
-    execBinaryAsync("git", ["--no-optional-locks", "log", "-n", "3", "--format=%h %s"], {
+    execBinaryAsync("git", [...SAFE_GIT_CONFIG_ARGS, "log", "--no-ext-diff", "--no-textconv", "-n", "3", "--format=%h %s"], {
       cwd: workspaceDir,
       timeoutMs,
       maxOutputBytes: 8192
     })
   ]);
+  let symRefRes = { error: true, exitCode: 1, stdout: "" };
+  if ((branchRes.error || branchRes.exitCode !== 0) && !statusRes.error && statusRes.exitCode === 0) {
+    symRefRes = await execBinaryAsync("git", [...SAFE_GIT_CONFIG_ARGS, "symbolic-ref", "--short", "HEAD"], {
+      cwd: workspaceDir,
+      timeoutMs,
+      maxOutputBytes: 4096
+    });
+  }
   const hasValidRepo = !branchRes.error && branchRes.exitCode === 0 || !symRefRes.error && symRefRes.exitCode === 0 || !statusRes.error && statusRes.exitCode === 0;
   if (!hasValidRepo) {
     return null;
@@ -303,19 +337,21 @@ var MANIFEST_SKIP_SUBDIRS = /* @__PURE__ */ new Set([
 function shortEntryName(name, maxLen = 28) {
   return name.length > maxLen ? `${name.slice(0, maxLen - 3)}...` : name;
 }
-async function getTwoLevelTree(workspaceDir) {
+async function getWorkspaceLayout(workspaceDir, topLevelOnly, ignoreInfo = null) {
   let topEntries;
   try {
     topEntries = await fs.readdir(workspaceDir, { withFileTypes: true });
   } catch {
     return null;
   }
+  const effIgnore = ignoreInfo ?? loadAntigravityIgnore(workspaceDir);
   const filteredTop = topEntries.filter((e) => {
     if (e.name === ".DS_Store") return false;
     if (e.isDirectory()) {
       if (e.name.startsWith(".")) return false;
       if (DEFAULT_IGNORE_DIRS.has(e.name)) return false;
     }
+    if (effIgnore.hasRules && effIgnore.isIgnored(e.name, e.isDirectory())) return false;
     return true;
   }).sort((a, b) => {
     if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
@@ -328,6 +364,11 @@ async function getTwoLevelTree(workspaceDir) {
   const lines = [];
   const maxTop = 20;
   const shownTop = filteredTop.slice(0, maxTop);
+  if (topLevelOnly) {
+    const names = shownTop.map((entry) => shortEntryName(entry.name) + (entry.isDirectory() ? "/" : ""));
+    if (filteredTop.length > maxTop) names.push(`+${filteredTop.length - maxTop} more`);
+    return `Layout (top level): ${names.join(", ")}`;
+  }
   const subResults = await Promise.all(
     shownTop.map(async (entry) => {
       if (!entry.isDirectory()) {
@@ -344,7 +385,10 @@ async function getTwoLevelTree(workspaceDir) {
           withFileTypes: true
         });
         const valid = sub.filter(
-          (s) => s.name !== ".DS_Store" && !(s.isDirectory() && isIgnoredSnapshotSubdir(s.name))
+          (s) =>
+            s.name !== ".DS_Store" &&
+            !(s.isDirectory() && isIgnoredSnapshotSubdir(s.name)) &&
+            !(effIgnore.hasRules && effIgnore.isIgnored(`${entry.name}/${s.name}`, s.isDirectory()))
         ).sort((a, b) => {
           if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
           if (a.isDirectory() && b.isDirectory()) {
@@ -404,19 +448,51 @@ async function getTwoLevelTree(workspaceDir) {
   return `Layout (2 levels):
 ${lines.join("\n")}`;
 }
+var CORE_MANIFEST_SCRIPT_RE = /^(?:test|check|verify(?::pkg)?|brief:check|prefix:budget|version:check|self-check|audit|build|lint|typecheck)$/i;
+var LOW_SIGNAL_INSTALL_SCRIPT_RE = /^(?:un)?install(?::|$)/i;
+function formatPackageManifestHint(label, rawScripts, compact = false) {
+  if (!Array.isArray(rawScripts) || rawScripts.length === 0) return label;
+  if (!compact) {
+    return `${label} scripts: ${rawScripts.slice(0, 12).join(", ")}`;
+  }
+  const nonInstall = rawScripts.filter((s) => !LOW_SIGNAL_INSTALL_SCRIPT_RE.test(s));
+  const pool = nonInstall.length > 0 ? nonInstall : rawScripts;
+  const chosen = [];
+  for (const s of pool) {
+    if (CORE_MANIFEST_SCRIPT_RE.test(s) && !chosen.includes(s)) {
+      chosen.push(s);
+      if (chosen.length >= 4) break;
+    }
+  }
+  if (chosen.length < 4) {
+    for (const s of pool) {
+      if (!chosen.includes(s)) {
+        chosen.push(s);
+        if (chosen.length >= 4) break;
+      }
+    }
+  }
+  const omitted = Math.max(0, rawScripts.length - chosen.length);
+  const suffix = omitted > 0 ? ` (+${omitted})` : "";
+  return `${label} scripts: ${chosen.join(", ")}${suffix}`;
+}
 async function detectManifestsInDir(dirPath, prefix) {
   const hints = [];
+  const pushTextHint = (text) => {
+    hints.push({ fullText: text, compactText: text });
+  };
   await Promise.all([
     // package.json
     (async () => {
       try {
         const raw = await fs.readFile(path.join(dirPath, "package.json"), "utf8");
         const pkg = JSON.parse(raw);
-        const scriptNames = pkg.scripts ? Object.keys(pkg.scripts).slice(0, 12) : [];
+        const rawScripts = pkg.scripts && typeof pkg.scripts === "object" ? Object.keys(pkg.scripts) : [];
         const label = pkg.name ? `${prefix}package.json (${pkg.name})` : `${prefix}package.json`;
-        hints.push(
-          scriptNames.length > 0 ? `${label} scripts: ${scriptNames.join(", ")}` : label
-        );
+        hints.push({
+          fullText: formatPackageManifestHint(label, rawScripts, false),
+          compactText: formatPackageManifestHint(label, rawScripts, true)
+        });
       } catch {
       }
     })(),
@@ -434,7 +510,7 @@ async function detectManifestsInDir(dirPath, prefix) {
               if (targets.length >= 10) break;
             }
           }
-          hints.push(
+          pushTextHint(
             targets.length > 0 ? `${name} targets: ${targets.join(", ")}` : name
           );
           break;
@@ -448,7 +524,7 @@ async function detectManifestsInDir(dirPath, prefix) {
         const raw = await fs.readFile(path.join(dirPath, "pom.xml"), "utf8");
         const stripped = raw.replace(/<parent>[\s\S]*?<\/parent>/i, "");
         const m = /<artifactId>\s*([^<\s]+)\s*<\/artifactId>/i.exec(stripped);
-        hints.push(
+        pushTextHint(
           m?.[1] ? `${prefix}pom.xml (${m[1]}, maven)` : `${prefix}pom.xml (maven)`
         );
       } catch {
@@ -459,7 +535,7 @@ async function detectManifestsInDir(dirPath, prefix) {
       for (const name of ["build.gradle.kts", "build.gradle"]) {
         try {
           await fs.access(path.join(dirPath, name));
-          hints.push(`${prefix}${name} (gradle)`);
+          pushTextHint(`${prefix}${name} (gradle)`);
           break;
         } catch {
         }
@@ -475,7 +551,7 @@ async function detectManifestsInDir(dirPath, prefix) {
         if (/\[tool\.mypy/.test(raw)) tools.push("mypy");
         if (/\[tool\.poetry/.test(raw)) tools.push("poetry");
         if (/\[tool\.uv/.test(raw)) tools.push("uv");
-        hints.push(
+        pushTextHint(
           tools.length > 0 ? `${prefix}pyproject.toml (${tools.join(", ")})` : `${prefix}pyproject.toml`
         );
       } catch {
@@ -486,7 +562,7 @@ async function detectManifestsInDir(dirPath, prefix) {
       try {
         const raw = await fs.readFile(path.join(dirPath, "Cargo.toml"), "utf8");
         const isWorkspace = /\[workspace\]/.test(raw);
-        hints.push(
+        pushTextHint(
           isWorkspace ? `${prefix}Cargo.toml (workspace)` : `${prefix}Cargo.toml`
         );
       } catch {
@@ -497,21 +573,38 @@ async function detectManifestsInDir(dirPath, prefix) {
       try {
         const raw = await fs.readFile(path.join(dirPath, "go.mod"), "utf8");
         const m = /^module\s+(\S+)/m.exec(raw);
-        hints.push(m?.[1] ? `${prefix}go.mod (${m[1]})` : `${prefix}go.mod`);
+        pushTextHint(m?.[1] ? `${prefix}go.mod (${m[1]})` : `${prefix}go.mod`);
+      } catch {
+      }
+    })(),
+    // pubspec.yaml (Dart / Flutter)
+    (async () => {
+      try {
+        const raw = await fs.readFile(path.join(dirPath, "pubspec.yaml"), "utf8");
+        const nameMatch = /^name\s*:\s*([A-Za-z0-9_.-]+)/m.exec(raw);
+        const isFlutter = /^\s*flutter\s*:/m.test(raw);
+        const meta = [nameMatch?.[1], isFlutter ? "flutter" : "dart"].filter(Boolean).join(", ");
+        pushTextHint(`${prefix}pubspec.yaml (${meta})`);
       } catch {
       }
     })()
   ]);
   return hints;
 }
-async function getProjectManifestSummary(workspaceDir) {
+async function getProjectManifestSummary(workspaceDir, ignoreInfo = null) {
+  const effIgnore = ignoreInfo ?? loadAntigravityIgnore(workspaceDir);
   const rootHints = await detectManifestsInDir(workspaceDir, "");
   const allHints = [...rootHints];
   try {
     const entries = await fs.readdir(workspaceDir, { withFileTypes: true });
     const subdirs = entries.filter(
-      (e) => e.isDirectory() && !e.name.startsWith(".") && !DEFAULT_IGNORE_DIRS.has(e.name) && !MANIFEST_SKIP_SUBDIRS.has(e.name)
-    ).sort((a, b) => a.name.localeCompare(b.name)).slice(0, 8);
+      (e) =>
+        e.isDirectory() &&
+        !e.name.startsWith(".") &&
+        !DEFAULT_IGNORE_DIRS.has(e.name) &&
+        !MANIFEST_SKIP_SUBDIRS.has(e.name) &&
+        !(effIgnore.hasRules && effIgnore.isIgnored(e.name, true))
+    ).sort((a, b) => a.name.localeCompare(b.name)).slice(0, 16);
     const nested = await Promise.all(
       subdirs.map(
         (d) => detectManifestsInDir(path.join(workspaceDir, d.name), `${d.name}/`)
@@ -523,9 +616,17 @@ async function getProjectManifestSummary(workspaceDir) {
   } catch {
   }
   if (allHints.length === 0) return null;
-  allHints.sort();
+  allHints.sort((a, b) => (a.fullText < b.fullText ? -1 : a.fullText > b.fullText ? 1 : 0));
+  const useCompact = allHints.length >= 3;
+  const maxItems = useCompact ? 8 : 6;
+  const lines = allHints
+    .slice(0, maxItems)
+    .map((h) => `  - ${useCompact ? h.compactText : h.fullText}`);
+  if (allHints.length > maxItems) {
+    lines.push(`  - ... (+${allHints.length - maxItems} more)`);
+  }
   return `Project:
-${allHints.slice(0, 6).map((h) => `  - ${h}`).join("\n")}`;
+${lines.join("\n")}`;
 }
 function fitSectionToChars(section, budget, marker) {
   if (budget <= 0) return "";
@@ -542,19 +643,21 @@ function fitSectionToChars(section, budget, marker) {
   return `${trimmed}
 ${marker}`;
 }
-async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
+export async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
   const maxChars = options.maxChars ?? 1500;
   const gitTimeoutMs = options.gitTimeoutMs ?? 800;
+  const omitGit = Boolean(options.omitGit);
   try {
     const stat = await fs.stat(workspaceDir);
     if (!stat.isDirectory()) return null;
   } catch {
     return null;
   }
+  const ignoreInfo = loadAntigravityIgnore(workspaceDir);
   const [gitSummary, treeSummary, projectSummary] = await Promise.all([
-    getGitSummary(workspaceDir, gitTimeoutMs),
-    getTwoLevelTree(workspaceDir),
-    getProjectManifestSummary(workspaceDir)
+    omitGit ? Promise.resolve(null) : getGitSummary(workspaceDir, gitTimeoutMs),
+    getWorkspaceLayout(workspaceDir, options.topLevelOnly, ignoreInfo),
+    getProjectManifestSummary(workspaceDir, ignoreInfo)
   ]);
   const header = `[agy-dart startup snapshot] Workspace: ${workspaceDir}`;
   const sections = [header, gitSummary, projectSummary, treeSummary].filter(
@@ -579,8 +682,13 @@ async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
     let budgetLeft = Math.max(0, maxChars - header.length - sepCount);
     if (projectSummary && budgetLeft > 0) {
       const otherPresent = Boolean(treeSummary);
+      const projectLineCount = projectSummary.split("\n").length - 1;
+      const treeRatio = projectLineCount >= 3 ? 0.38 : 0.75;
+      const treeReserve = otherPresent
+        ? Math.min(treeSummary.length, Math.floor(budgetLeft * treeRatio))
+        : 0;
       const projectCap = otherPresent
-        ? Math.min(projectSummary.length, Math.max(80, Math.floor(budgetLeft * 0.25)))
+        ? Math.min(projectSummary.length, Math.max(80, budgetLeft - treeReserve))
         : budgetLeft;
       projectPart = fitSectionToChars(
         projectSummary,
@@ -617,7 +725,7 @@ function firstNonEmptyPath(list) {
   }
   return "";
 }
-async function readStdin(timeoutMs = 1500) {
+function readStdin(timeoutMs = 1500) {
   return new Promise((resolve) => {
     const chunks = [];
     let settled = false;
@@ -687,4 +795,20 @@ async function main() {
     process.stdout.write("{}\n");
   }
 }
-void main();
+const __fastSelfPath = path.resolve(fileURLToPath(import.meta.url));
+function isSameScriptPath(a, b) {
+  if (!a || !b) return false;
+  const norm = (p) => {
+    const resolved = path.resolve(p);
+    let real = resolved;
+    try {
+      real = fsSync.realpathSync(resolved);
+    } catch {
+    }
+    return process.platform === "win32" ? real.toLowerCase() : real;
+  };
+  return norm(a) === norm(b);
+}
+if (process.argv[1] && isSameScriptPath(process.argv[1], __fastSelfPath)) {
+  void main();
+}

@@ -2,6 +2,20 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
+const NOOP_ANTIGRAVITY_IGNORE = Object.freeze({
+  hasRules: false,
+  ignoreFilePath: null,
+  fingerprint: "",
+  isIgnored: () => false
+});
+let getAntigravityIgnoreFingerprint = () => "";
+let loadAntigravityIgnore = () => NOOP_ANTIGRAVITY_IGNORE;
+try {
+  ({ getAntigravityIgnoreFingerprint, loadAntigravityIgnore } = await import("./ignore-rules.js"));
+} catch {
+  // Fail-open when repo-skeleton.js runs from a partial isolated copy
+}
+
 const IGNORE_DIRS = new Set([
   ".git",
   ".hg",
@@ -102,10 +116,30 @@ function toWorkspaceRel(targetPath, workspaceDir) {
   return rel;
 }
 
+const SAFE_GIT_HEAD_ARGS = Object.freeze([
+  "--no-optional-locks",
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.hooksPath=",
+  "-c",
+  "diff.external=",
+  "-c",
+  "gpg.program=false",
+  "-c",
+  "gpg.openpgp.program=false",
+  "-c",
+  "gpg.ssh.program=false",
+  "-c",
+  "gpg.x509.program=false",
+  "rev-parse",
+  "HEAD"
+]);
+
 /** Fast git HEAD SHA lookup (returns null if not a git repo or unborn) */
 export function getGitHeadSha(workspaceDir, timeoutMs = 400) {
   try {
-    const res = spawnSync("git", ["--no-optional-locks", "rev-parse", "HEAD"], {
+    const res = spawnSync("git", SAFE_GIT_HEAD_ARGS, {
       cwd: workspaceDir,
       encoding: "utf8",
       timeout: timeoutMs,
@@ -131,6 +165,7 @@ export function collectSourceFiles(workspaceDir, maxFiles = 120, maxDepth = 8) {
   const files = [];
   if (!workspaceDir || maxFiles <= 0 || maxDepth < 0) return files;
   const rootDir = path.resolve(workspaceDir);
+  const ignoreInfo = loadAntigravityIgnore(rootDir);
   const maxDirs = Math.max(400, maxFiles * 4);
   let dirsVisited = 0;
 
@@ -165,14 +200,16 @@ export function collectSourceFiles(workspaceDir, maxFiles = 120, maxDepth = 8) {
   for (const entry of rootEntries) {
     if (files.length >= maxFiles) return files;
     if (entry.isFile()) {
+      if (ignoreInfo.hasRules && ignoreInfo.isIgnored(entry.name, false)) continue;
       const ext = path.extname(entry.name).toLowerCase();
       if (SOURCE_EXTS.has(ext)) {
         files.push(path.join(rootDir, entry.name));
       }
     } else if (entry.isDirectory() && maxDepth >= 1) {
       if (entry.name.startsWith(".") || IGNORE_DIRS.has(entry.name)) continue;
+      if (ignoreInfo.hasRules && ignoreInfo.isIgnored(entry.name, true)) continue;
       const lower = entry.name.toLowerCase();
-      const item = { name: entry.name, dir: path.join(rootDir, entry.name), depth: 1 };
+      const item = { name: entry.name, dir: path.join(rootDir, entry.name), relPosix: entry.name, depth: 1 };
       if (PRIORITY_ROOT_RANK.has(lower)) {
         rootPriorityDirs.push(item);
       } else if (LOW_PRIORITY_DIRS.has(lower)) {
@@ -193,7 +230,7 @@ export function collectSourceFiles(workspaceDir, maxFiles = 120, maxDepth = 8) {
   function drainBfs(queue, targetQueue) {
     let head = 0;
     while (head < queue.length && files.length < maxFiles && dirsVisited < maxDirs) {
-      const { dir, depth } = queue[head++];
+      const { dir, relPosix, depth } = queue[head++];
       if (depth > maxDepth) continue;
       dirsVisited++;
       const entries = readSortedEntries(dir);
@@ -202,15 +239,18 @@ export function collectSourceFiles(workspaceDir, maxFiles = 120, maxDepth = 8) {
 
       for (const entry of entries) {
         if (files.length >= maxFiles) return;
+        const childRelPosix = `${relPosix}/${entry.name}`;
         if (entry.isFile()) {
+          if (ignoreInfo.hasRules && ignoreInfo.isIgnored(childRelPosix, false)) continue;
           const ext = path.extname(entry.name).toLowerCase();
           if (SOURCE_EXTS.has(ext)) {
             files.push(path.join(dir, entry.name));
           }
         } else if (entry.isDirectory() && depth < maxDepth) {
           if (entry.name.startsWith(".") || IGNORE_DIRS.has(entry.name)) continue;
+          if (ignoreInfo.hasRules && ignoreInfo.isIgnored(childRelPosix, true)) continue;
           const lower = entry.name.toLowerCase();
-          const child = { name: entry.name, dir: path.join(dir, entry.name), depth: depth + 1 };
+          const child = { name: entry.name, dir: path.join(dir, entry.name), relPosix: childRelPosix, depth: depth + 1 };
           if (targetQueue !== qLow && LOW_PRIORITY_DIRS.has(lower)) {
             nextLowTier.push(child);
           } else {
@@ -1117,7 +1157,9 @@ export function getCachedRepoHotspots(workspaceDir, store = null, options = {}) 
     if (!workspaceDir || !fs.existsSync(workspaceDir)) return "";
     const normalizedRoot = path.resolve(workspaceDir);
     const headSha = options.headSha !== undefined ? options.headSha : getGitHeadSha(normalizedRoot);
-    const cacheKeySha = headSha || "nogit";
+    const baseSha = headSha || "nogit";
+    const ignoreFp = getAntigravityIgnoreFingerprint(normalizedRoot);
+    const cacheKeySha = ignoreFp ? `${baseSha}:ai:${ignoreFp}` : baseSha;
     const maxAgeMs = headSha ? 7 * 24 * 3600 * 1000 : 6 * 3600 * 1000;
 
     if (store && typeof store.getRepoCache === "function") {
