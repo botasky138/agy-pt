@@ -17,8 +17,8 @@
     hostName === '';
   if (!isAllowedOrigin) return;
 
-  const MODULE_VERSION = '3.4.1-20261206';
-  const MODULE_BUILD = 342;
+  const MODULE_VERSION = '3.4.2-20261206';
+  const MODULE_BUILD = 343;
   const HOST_ID = 'ag-periodic-model-picker-host';
   const CLOAK_STYLE_ID = 'ag-periodic-model-picker-cloak-style';
   const HUD_HOST_ID = 'ag-pt-composer-hud';
@@ -1156,13 +1156,23 @@
     return null;
   }
 
+  function extractModelLabelFromAria(aria) {
+    const raw = String(aria || '').trim();
+    const m = raw.match(/(?:current|当前)\s*[:：]\s*(.+)$/i);
+    if (!m) return '';
+    return m[1]
+      .replace(/(?:\.\s*(?:Applies\s+to|适用于|For\s+messages|用于)|[。；;]\s*(?:适用于|用于)).*$/i, '')
+      .replace(/\.\s*$/, '')
+      .trim();
+  }
+
   function extractCurrentModelFromButton(btn) {
     if (!btn) return '';
     const aria = (btn.getAttribute('aria-label') || '').trim();
-    const m = aria.match(/(?:current|当前)\s*[:：]\s*(.+)$/i);
-    if (m) {
-      const parsed = parseModelLabel(m[1]);
-      return parsed.canonicalKey || normalizeKey(m[1]);
+    const ariaLabel = extractModelLabelFromAria(aria);
+    if (ariaLabel) {
+      const parsed = parseModelLabel(ariaLabel);
+      return parsed.canonicalKey || normalizeKey(ariaLabel);
     }
     const text = extractOptionLinesFromDom(btn).join(' ').replace(/\s+/g, ' ').trim();
     if (text && looksLikeModelName(text)) {
@@ -1575,7 +1585,17 @@
     return items;
   }
 
-  // 解析 View Usage 二级弹窗文本为结构化额度池数组（同时支持多行、同行、单池紧凑行）
+  const USAGE_PCT_RE =
+    /\b(\d{1,3}(?:\.\d+)?)\s*%\s*(?:(left|remaining|available|used)\b|(剩余|可用|已用))|(剩余|可用|已用)\s*(\d{1,3}(?:\.\d+)?)\s*%/i;
+  const USAGE_PCT_RE_G =
+    /\b(\d{1,3}(?:\.\d+)?)\s*%\s*(?:(?:left|remaining|available|used)\b|(?:剩余|可用|已用))|(?:剩余|可用|已用)\s*(\d{1,3}(?:\.\d+)?)\s*%/gi;
+  const USAGE_BARE_PCT_LINE_RE = /^(\d{1,3}(?:\.\d+)?)\s*%$/;
+  const USAGE_BUCKET_PHRASE_RE_G =
+    /(?:剩余\s*)?(?:周额度|每周限额?|周限额|周上限|5\s*小时限额|5\s*小时额度|5h\s*限额)|\b(?:weekly|five[\s-]*hour|5[\s-]*hours?|5h)\s*(?:limit|quota)?(?:\s+remaining)?\b/gi;
+  const USAGE_RESET_PHRASE_RE_G =
+    /(?:(?:weekly|five[\s-]*hour|5[\s-]*hours?|5h)\s*limit\s*,?\s*)?(?:resets?|refreshes?)\s+in\s+[^·|]+|(?:[0-9]+\s*(?:天|小时|分钟?|秒|日|h|d|m)(?:\s*[0-9]+\s*(?:天|小时|分钟?|秒|日|h|d|m))*\s*后(?:完全)?(?:重置|刷新))/gi;
+
+  // 解析 View Usage 二级弹窗文本为结构化额度池数组（同时支持多行、同行、单池紧凑行及 Hans 拆分节点）
   function parseUsagePanelLines(lines) {
     if (!Array.isArray(lines) || !lines.length) return [];
     const pools = [];
@@ -1601,22 +1621,32 @@
       return found;
     };
 
-    const parsePctFromLine = (line) => {
-      // 必须明确带 left/remaining/剩余/used/已用 后缀或中文前缀，防止误抓普通文本中的任意百分号
-      const m = line.match(/\b(\d{1,3}(?:\.\d+)?)\s*%\s*(?:(left|remaining|used)\b|(剩余|已用))|(剩余|已用)\s*(\d{1,3}(?:\.\d+)?)\s*%/i);
-      if (!m) return null;
-      let val = Number(m[1] !== undefined ? m[1] : m[5]);
-      if (Number.isNaN(val)) return null;
-      const suffix = m[2] || m[3] || m[4] || '';
-      if (/^(used|已用)$/i.test(suffix)) {
-        val = 100 - val;
+    const parsePctFromLine = (line, allowBarePct = false) => {
+      // 必须明确带 left/remaining/available/used/剩余/可用/已用 前后缀，仅在已定位到具体池与周期后才兜底匹配纯数字百分比
+      const m = line.match(USAGE_PCT_RE);
+      if (m) {
+        let val = Number(m[1] !== undefined ? m[1] : m[5]);
+        if (Number.isNaN(val)) return null;
+        const suffix = m[2] || m[3] || m[4] || '';
+        if (/^(used|已用)$/i.test(suffix)) {
+          val = 100 - val;
+        }
+        return Math.max(0, Math.min(100, Math.round(val)));
       }
-      return Math.max(0, Math.min(100, Math.round(val)));
+      if (allowBarePct) {
+        const bare = line.match(USAGE_BARE_PCT_LINE_RE);
+        if (bare) {
+          const val = Number(bare[1]);
+          if (!Number.isNaN(val)) return Math.max(0, Math.min(100, Math.round(val)));
+        }
+      }
+      return null;
     };
 
-    const isResetLine = (line) => /(?:resets?\s+in\b|重置于|后重置|将于.*重置|距离重置|后恢复)/i.test(line);
+    const isResetLine = (line) =>
+      /(?:(?:resets?|refreshes?)\s+in\b|重置于|后(?:完全)?(?:重置|刷新)|将于.*(?:重置|刷新)|距离重置|后恢复)/i.test(line);
     const isWeeklyKeyword = (line) => /(?:周额度|每周|周限额|周上限|\bweekly\b)/i.test(line);
-    const isFiveHourKeyword = (line) => /(?:\b5\s*h\b|5\s*小时|5\s*hours?)/i.test(line);
+    const isFiveHourKeyword = (line) => /(?:\b5\s*h\b|5\s*小时|5\s*hours?|five[\s-]*hour)/i.test(line);
 
     const assignPct = (pool, bucket, pct, resetText = '') => {
       if (!pool || pct === null) return;
@@ -1649,28 +1679,34 @@
 
     for (const raw of lines) {
       const line = String(raw || '').replace(/\s+/g, ' ').trim();
-      if (!line || line.length > 90) continue;
-      if (/^(用量|usage|model\s*usage|view\s*usage|额度|额度用量)$/i.test(line)) continue;
+      if (!line || line.length > 140) continue;
+      if (/^(用量|usage|model\s*usage|view\s*usage|查看用量|额度|额度用量)$/i.test(line)) continue;
+      if (/^(?:本组包含的模型|可用\s*AI\s*积分|models\s+within\s+this\s+group|available\s+ai\s+credits)/i.test(line)) {
+        continue;
+      }
 
-      const pct = parsePctFromLine(line);
+      const pct = parsePctFromLine(line, false);
       const hasWeekly = isWeeklyKeyword(line);
       const has5h = isFiveHourKeyword(line);
       const hasReset = isResetLine(line);
+      const cleanReset = hasReset
+        ? line.replace(USAGE_PCT_RE_G, '').replace(/\s+/g, ' ').trim()
+        : '';
 
-      // 剥离百分比和 reset 后判断本行是否携带新的池标题（例如图 7 底部："Gemini 4 Argon 40% left"）
+      // 剥离百分比、重置时间与周期标签后判断本行是否携带新的池标题（例如 "Gemini 4 Argon 周额度" 或 "Gemini 4 Argon 40% left"）
       const strippedTitle = line
-        .replace(/(?:\b\d{1,3}(?:\.\d+)?\s*%\s*(?:(?:left|remaining|used)\b|剩余|已用)|(?:剩余|已用)\s*\d{1,3}(?:\.\d+)?\s*%)/gi, '')
-        .replace(/(?:weekly\s+limit\s*,?\s*)?resets?\s+in\s+[^·|]+/gi, '')
+        .replace(USAGE_PCT_RE_G, '')
+        .replace(USAGE_RESET_PHRASE_RE_G, '')
+        .replace(USAGE_BUCKET_PHRASE_RE_G, '')
+        .replace(/\s+/g, ' ')
+        .replace(/^[\s,·|/:-]+|[\s,·|/:-]+$/g, '')
         .trim();
 
-      // 池标题必须是简洁短词（2~42 字、不含句子标点），彻底杜绝聊天段落混入
+      // 池标题必须是简洁短词（2~42 字、不含句子标点），彻底杜绝聊天段落和组内说明混入
       const looksLikePoolHeader =
         strippedTitle.length >= 2 &&
         strippedTitle.length <= 42 &&
-        !/[，。：；！？!?,;()（）`~]/.test(strippedTitle) &&
-        !hasWeekly &&
-        !has5h &&
-        !hasReset &&
+        !/[，。：:；！？!?,;()（）`~]/.test(strippedTitle) &&
         /(?:gemini|claude|gpt|model|模型|argon|neon|hydrogen|carbon|flash|orchestrator|openai|anthropic|deepseek)/i.test(strippedTitle);
 
       if (looksLikePoolHeader) {
@@ -1679,46 +1715,54 @@
           currentPool._pendingPct = null;
         }
         currentPool = ensurePool(strippedTitle);
-        currentBucket = 'pending';
+        currentBucket = has5h ? '5h' : hasWeekly ? 'weekly' : 'pending';
         if (pct !== null) {
-          assignPct(currentPool, 'pending', pct);
+          assignPct(currentPool, currentBucket, pct, cleanReset);
+        } else if (hasReset && cleanReset) {
+          attachReset(currentPool, currentBucket, cleanReset);
         }
         continue;
       }
 
       if (!currentPool) continue;
 
+      const effPct =
+        pct !== null
+          ? pct
+          : (currentBucket === 'weekly' || currentBucket === '5h')
+            ? parsePctFromLine(line, true)
+            : null;
+
       if (has5h) {
         currentBucket = '5h';
         if (currentPool._pendingPct !== null && !currentPool.fiveHour) {
-          currentPool.fiveHour = { pct: currentPool._pendingPct, resetText: hasReset ? line : (currentPool._pendingReset || '') };
+          currentPool.fiveHour = { pct: currentPool._pendingPct, resetText: cleanReset || currentPool._pendingReset || '' };
           currentPool._pendingPct = null;
         }
-        if (pct !== null) assignPct(currentPool, '5h', pct, hasReset ? line : '');
-        else if (hasReset) attachReset(currentPool, '5h', line);
+        if (effPct !== null) assignPct(currentPool, '5h', effPct, cleanReset);
+        else if (hasReset && cleanReset) attachReset(currentPool, '5h', cleanReset);
         continue;
       }
 
       if (hasWeekly) {
         currentBucket = 'weekly';
         if (currentPool._pendingPct !== null && !currentPool.weekly) {
-          currentPool.weekly = { pct: currentPool._pendingPct, resetText: hasReset ? line : (currentPool._pendingReset || '') };
+          currentPool.weekly = { pct: currentPool._pendingPct, resetText: cleanReset || currentPool._pendingReset || '' };
           currentPool._pendingPct = null;
         }
-        if (pct !== null) assignPct(currentPool, 'weekly', pct, hasReset ? line : '');
-        else if (hasReset) attachReset(currentPool, 'weekly', line);
+        if (effPct !== null) assignPct(currentPool, 'weekly', effPct, cleanReset);
+        else if (hasReset && cleanReset) attachReset(currentPool, 'weekly', cleanReset);
         continue;
       }
 
       if (hasReset) {
-        const cleanReset = line.replace(/(?:\b\d{1,3}(?:\.\d+)?\s*%\s*(?:(?:left|remaining|used)\b|剩余|已用)|(?:剩余|已用)\s*\d{1,3}(?:\.\d+)?\s*%)/gi, '').trim();
-        if (pct !== null) assignPct(currentPool, currentBucket, pct, cleanReset);
-        else attachReset(currentPool, currentBucket, cleanReset);
+        if (effPct !== null) assignPct(currentPool, currentBucket, effPct, cleanReset);
+        else if (cleanReset) attachReset(currentPool, currentBucket, cleanReset);
         continue;
       }
 
-      if (pct !== null) {
-        assignPct(currentPool, currentBucket, pct);
+      if (effPct !== null) {
+        assignPct(currentPool, currentBucket, effPct);
       }
     }
 
@@ -1754,10 +1798,18 @@
     return false;
   }
 
-  // 通过文本节点精准定位刚弹出的 View Usage 紧凑浮层（不依赖 role 属性，同时 100% 跳过聊天窗口）
+  // 通过文本节点精准定位刚弹出的 View Usage 紧凑浮层（支持 React 拆分节点，不依赖 role 属性，100% 跳过聊天区）
   function findUsagePopoverByText(nativeMenuEl, ignoredMenus = null) {
-    const usageTextRe = /\b\d{1,3}(?:\.\d+)?\s*%\s*(?:(?:left|remaining|used)\b|剩余|已用)|(?:剩余|已用)\s*\d{1,3}(?:\.\d+)?\s*%/i;
-    const hitEls = [];
+    const hitEls = new Set();
+    const splitHintRe = /%|left|remaining|available|used|剩余|可用|已用/i;
+    const isUsageTextMatch = (val, parentEl) => {
+      if (val.length <= 80 && USAGE_PCT_RE.test(val)) return true;
+      if (val.length <= 40 && splitHintRe.test(val) && parentEl) {
+        const pText = String(parentEl.textContent || '').replace(/\s+/g, ' ').trim();
+        if (pText.length <= 120 && USAGE_PCT_RE.test(pText)) return true;
+      }
+      return false;
+    };
 
     const visitNode = (node) => {
       if (!node) return;
@@ -1772,8 +1824,9 @@
       }
       if (node.nodeType === 3) {
         const val = String(node.nodeValue || '');
-        if (val.length <= 80 && usageTextRe.test(val) && node.parentNode && node.parentNode.nodeType === 1) {
-          hitEls.push(node.parentNode);
+        const p = node.parentElement || node.parentNode;
+        if (p && p.nodeType === 1 && isUsageTextMatch(val, p)) {
+          hitEls.add(p);
         }
       }
     };
@@ -1786,12 +1839,12 @@
           if (p.closest(`#${HOST_ID}, pre, code, ${NON_POPOVER_GUARD_SELECTOR}`)) return NodeFilter.FILTER_REJECT;
           if (nativeMenuEl && nativeMenuEl.contains(p)) return NodeFilter.FILTER_REJECT;
           const val = String(node.nodeValue || '');
-          return val.length <= 80 && usageTextRe.test(val) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+          return isUsageTextMatch(val, p) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
         },
       });
       let n;
       while ((n = walker.nextNode())) {
-        if (n.parentElement) hitEls.push(n.parentElement);
+        if (n.parentElement) hitEls.add(n.parentElement);
       }
     } else {
       visitNode(document.body);
@@ -1807,7 +1860,7 @@
       let candidatePools = 0;
       for (let depth = 0; cur && depth < 12; depth++, cur = cur.parentNode) {
         if (cur.nodeType !== 1) break;
-        if (isExcludedNonPopoverContainer(cur, nativeMenuEl, 1200)) break;
+        if (isExcludedNonPopoverContainer(cur, nativeMenuEl, 2400)) break;
         if (ignoredMenus && ignoredMenus.has(cur)) continue;
         if (visitedParents.has(cur)) continue;
         const pools = parseUsagePanelLines(extractOptionLinesFromDom(cur));
@@ -1829,7 +1882,7 @@
 
   // 查找当前页面中与 triggerRow 对应的已弹出二/三级子菜单（mode: 'effort' | 'orchestrator' | 'usage'，严格禁止误扫主界面与聊天区）
   function findActiveSubmenu(nativeMenuEl, triggerRow, mode, ignoredMenus = null) {
-    const maxLen = mode === 'effort' ? 360 : mode === 'orchestrator' ? 680 : 1200;
+    const maxLen = mode === 'effort' ? 360 : mode === 'orchestrator' ? 680 : 2400;
 
     const matchesMode = (el) => {
       if (triggerRow && (el === triggerRow || el.contains(triggerRow))) return false;
@@ -2307,13 +2360,13 @@
   function formatCompactResetText(resetText) {
     const raw = String(resetText || '').replace(/\s+/g, ' ').trim();
     if (!raw) return '';
-    const enMatch = raw.match(/(?:resets?\s+in\s+|in\s+)([0-9]+\s*[dhms](?:\s+[0-9]+\s*[dhms])*)/i);
+    const enMatch = raw.match(/(?:(?:resets?|refreshes?)\s+in\s+|in\s+)([0-9]+\s*[dhms](?:\s+[0-9]+\s*[dhms])*)/i);
     if (enMatch) return `⟳ ${enMatch[1].replace(/\s+/g, ' ').trim()}`;
     const zhBefore = raw.match(/([0-9]+\s*(?:天|小时|分钟?|秒|日|h|d|m)(?:\s*[0-9]+\s*(?:天|小时|分钟?|秒|日|h|d|m))*)\s*后/i);
     if (zhBefore) return `⟳ ${zhBefore[1].replace(/\s+/g, '')}`;
     const cleaned = raw
       .replace(/^(?:weekly|5-hour|5h)\s*limit[,:：\s-]*/i, '')
-      .replace(/^(?:resets?\s*(?:in|at)?|重置于|后重置)[:：\s-]*/i, '')
+      .replace(/^(?:(?:resets?|refreshes?)\s*(?:in|at)?|重置于|后重置|刷新于|后刷新)[:：\s-]*/i, '')
       .trim();
     return cleaned ? `⟳ ${cleaned}` : '';
   }
@@ -6155,10 +6208,8 @@
   function resolveModelInfoForButton(modelBtn) {
     if (!modelBtn) return { label: '', accent: '#4c8bf5', quota: null };
     const aria = (modelBtn.getAttribute('aria-label') || '').trim();
-    const ariaMatch = aria.match(/(?:current|当前)\s*[:：]\s*(.+)$/i);
-    const rawLabel = ariaMatch
-      ? ariaMatch[1].trim()
-      : extractOptionLinesFromDom(modelBtn).join(' ').replace(/\s+/g, ' ').trim();
+    const rawLabel = extractModelLabelFromAria(aria) ||
+      extractOptionLinesFromDom(modelBtn).join(' ').replace(/\s+/g, ' ').trim();
     if (!rawLabel) return { label: '', accent: '#4c8bf5', quota: null };
 
     const parsed = parseModelLabel(rawLabel);
@@ -6167,12 +6218,12 @@
       (parsed.isOrchestrator ? getOrchestratorSubModelAccent(parsed.orchestratorTier || parsed.baseName, parsed.vendor) : null) ||
       '#4c8bf5';
     const quota = getQuotaForTarget({
-      baseName: parsed.baseName || rawLabel,
+      baseName: parsed.orchSubModelBaseName || parsed.baseName || rawLabel,
       vendor: parsed.vendor || 'Google',
       isOrchestrator: !!parsed.isOrchestrator,
       orchestratorTier: parsed.orchestratorTier || '',
     });
-    return { label: parsed.baseName || rawLabel, accent, quota };
+    return { label: parsed.shortName || parsed.baseName || rawLabel, accent, quota };
   }
 
   function removeComposerHalo() {

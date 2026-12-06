@@ -439,8 +439,8 @@ EOF
     /usr/bin/plutil -replace CFBundleDisplayName -string "$WRAPPER_NAME" "$WRAPPER_APP/Contents/Info.plist"
     /usr/bin/plutil -replace CFBundleName -string "$WRAPPER_NAME" "$WRAPPER_APP/Contents/Info.plist"
     /usr/bin/plutil -replace CFBundleIdentifier -string "$WRAPPER_BUNDLE_ID" "$WRAPPER_APP/Contents/Info.plist"
-    /usr/bin/plutil -replace CFBundleShortVersionString -string "3.4.1" "$WRAPPER_APP/Contents/Info.plist"
-    /usr/bin/plutil -replace CFBundleVersion -string "341" "$WRAPPER_APP/Contents/Info.plist"
+    /usr/bin/plutil -replace CFBundleShortVersionString -string "3.4.2" "$WRAPPER_APP/Contents/Info.plist"
+    /usr/bin/plutil -replace CFBundleVersion -string "342" "$WRAPPER_APP/Contents/Info.plist"
     /usr/bin/plutil -replace LSUIElement -bool true "$WRAPPER_APP/Contents/Info.plist"
   else
     mkdir -p "$WRAPPER_APP/Contents/MacOS" "$WRAPPER_APP/Contents/Resources"
@@ -471,9 +471,9 @@ EOF
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>3.4.1</string>
+  <string>3.4.2</string>
   <key>CFBundleVersion</key>
-  <string>341</string>
+  <string>342</string>
   <key>LSMinimumSystemVersion</key>
   <string>12.0</string>
   <key>LSUIElement</key>

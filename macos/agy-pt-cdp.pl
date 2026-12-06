@@ -685,8 +685,7 @@ sub parse_transcript_telemetry {
       $warm_in_sum = 0;
       $warm_cr_sum = 0;
       $pending_tool_calls = 0;
-      my $ctx = $inp + $cr + $cc;
-      $current_ctx = $ctx if $ctx > 0;
+      $current_ctx = $out > 0 ? $out : 0;
       $total_in  += ($inp + $cc);
       $total_cr  += $cr;
       $total_out += $out;

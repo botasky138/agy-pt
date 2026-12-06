@@ -3160,16 +3160,17 @@
             shouldSendHostFocus = true;
           }
         }
-        const scopeBody = JSON.stringify({ scope: reqScope, conversationId: convId, conversationConfirmed: confirmedConv });
-        const kaScopeBody = window.sidecar
-          ? JSON.stringify({
+        const kaScopePayload = window.sidecar
+          ? {
               scope: reqScope,
               conversationId: convId,
               conversationConfirmed: confirmedConv,
               fromSidecarHost: true,
               ...(shouldSendHostFocus ? { hostFocusEvent: true } : {})
-            })
-          : scopeBody;
+            }
+          : { scope: reqScope, conversationId: convId, conversationConfirmed: confirmedConv };
+        const kaScopeBody = JSON.stringify(kaScopePayload);
+        const kvScopeBody = manual ? JSON.stringify({ ...kaScopePayload, forceRefresh: true }) : kaScopeBody;
 
         const makePostOpts = (body) =>
           abortSignal ? { method: 'POST', body, signal: abortSignal } : { method: 'POST', body };
@@ -3328,7 +3329,7 @@
 
         const kvP = (async () => {
           try {
-            const kvRes = await apiFetch('/api/cache-diag', makePostOpts(kaScopeBody));
+            const kvRes = await apiFetch('/api/cache-diag', makePostOpts(kvScopeBody));
             if (isStale()) return;
             if (!kvRes || !kvRes.ok) {
               kvConsecutiveFailures += 1;
@@ -3876,10 +3877,24 @@
       }, 400);
     }
 
+    let safetyRefreshFeedbackTimer = null;
+
     async function refreshSafetyAudit(force = true) {
       const myReqSeq = ++safetyAuditRequestSeq;
       const reqHostEpoch = hostSwitchEpoch;
       lastSafetyAuditFetchMs = Date.now();
+      const btn = force ? document.getElementById('safety-refresh-btn') : null;
+      if (btn) {
+        if (safetyRefreshFeedbackTimer !== null) {
+          clearTimeout(safetyRefreshFeedbackTimer);
+          safetyRefreshFeedbackTimer = null;
+        }
+        btn.disabled = true;
+        btn.textContent = t('refreshingBtn');
+      }
+      if (force) {
+        refreshData(true);
+      }
       try {
         const res = await apiFetch('/api/safety-audit', {
           method: 'POST',
@@ -3891,6 +3906,16 @@
         cachedSafetyAudit = sa;
         renderSafetyAuditCard(sa);
       } catch {}
+      finally {
+        if (btn && btn.isConnected !== false) {
+          btn.disabled = false;
+          btn.textContent = t('refreshedBtn');
+          safetyRefreshFeedbackTimer = setTimeout(() => {
+            safetyRefreshFeedbackTimer = null;
+            if (btn.isConnected !== false) btn.textContent = t('refreshBtn');
+          }, 1200);
+        }
+      }
     }
 
     async function openSafetyHandoffBrief() {
@@ -4376,7 +4401,7 @@
         ? Math.floor(Number(alignedKa.effectiveTtlSec))
         : Number(kv?.cacheTtlSec);
       const ctxTokens = Number(kv?.currentContextTokens || 0);
-      if (!kv || !kv.transcriptFound || !kv.turnsWithUsage || !Number.isFinite(lastMs) || !(ttlSec > 0) || ctxTokens < 4000) {
+      if (!kv || !kv.transcriptFound || !kv.turnsWithUsage || kv.justCompacted === true || kv.ttlStatus === 'cold' || !Number.isFinite(lastMs) || !(ttlSec > 0) || ctxTokens < 4000) {
         kvTtlState = null;
         stopKvTtlTimer();
         const rowEl = document.getElementById('kv-ttl-bar-row');
@@ -6066,7 +6091,9 @@
       }
       if (synthEl) {
         const nextBase = hasKv
-          ? t('ctxSynthActive', { pct: pctStr, tok: tokensPreserved.toLocaleString(), rate: rateStr })
+          ? (cachedKv.justCompacted === true
+              ? t('ctxSynthCompacted', { tok: tokensPreserved.toLocaleString(), rate: rateStr })
+              : t('ctxSynthActive', { pct: pctStr, tok: tokensPreserved.toLocaleString(), rate: rateStr }))
           : t('ctxSynthIdle', { tok: tokensPreserved.toLocaleString(), rate: rateStr });
         synthEl.textContent = nextBase;
         if (synthEl.dataset) {
@@ -6704,7 +6731,9 @@
       }
       if (ctxEl) {
         const curK = Math.round((kv.currentContextTokens || 0) / 1000);
-        ctxEl.innerText = `${curK}k / ${winK}k`;
+        ctxEl.innerText = kv.justCompacted === true
+          ? (curK > 0 ? `~${curK}k / ${winK}k` : `0k / ${winK}k`)
+          : `${curK}k / ${winK}k`;
         ctxEl.title = t('ctxTip', {
           cur: (kv.currentContextTokens || 0).toLocaleString(),
           win: (kv.modelProfile?.windowTokens || 200000).toLocaleString(),
@@ -6792,6 +6821,9 @@
         if (kvTurnActive) {
           ttlEl.className = 'meta-tag is-info';
           ttlEl.innerText = t('ttlActiveBadge');
+        } else if (kv.justCompacted === true) {
+          ttlEl.className = 'meta-tag';
+          ttlEl.innerText = t('ttlCompactedBadge');
         } else if (kv.ttlStatus === 'expired') {
           ttlEl.className = 'meta-tag is-danger';
           ttlEl.innerText = t('ttlExpiredBadge', { idle: fmtSec(kv.idleSeconds) });

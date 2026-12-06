@@ -24,7 +24,8 @@
   - **生成速度徽章 & 纯只读断流提醒**：实时流式估算 + 基于 `transcript.jsonl` 的精准 `tok/s` 与会话平均速度；在非工具等待阶段连续静默 `≥90s` 无新输出或步骤推进时显示温和琥珀色「断流 mm:ss」纯只读提醒（零干预原版请求）。
 - **内置 `agy-dart` 一体化加速与上下文护栏** *(已升级内置 v1.20.4)*
   - 内置离线 [zou172866/Antigravity-agy-dart](https://github.com/zou172866/Antigravity-agy-dart)（MIT 协议，含 macOS 软链与 `ripgrep` 路径修复）：在环境满足 `Node.js 22.16+ 或 24+` 时由 `./macos/install.sh` 或 `Install-AgyPT.ps1` 自动安装到 `~/.gemini/config/plugins/agy-dart` 并跑通 `doctor` 自检；支持 `--no-dart` / `-SkipDart` 按需跳过。
-  - 修复了 [Antigravity-Hans](https://github.com/yuexps/Antigravity-Hans) 上游 `v0.5.6+` 将动态汉化脚本迁移至 `resources/antigravity-hans-overlay.js` 的拉取地址，完整适配 Antigravity `2.38.0`。
+  - 修复了 [Antigravity-Hans](https://github.com/yuexps/Antigravity-Hans) 上游 `v0.5.6+` 将动态汉化脚本迁移至 `resources/antigravity-hans-overlay.js` 的拉取地址，并兼容其 `% 可用` 拆分节点、`Gemini 4 Argon 周额度` 及 Antigravity `2.38.0` `/btw` 按钮标签解析（v3.4.2）。
+  - 恢复 `agy-dart` 仪表盘顶部手动刷新按钮（`forceRefresh` 穿透缓存）及安全审计刷新反馈，并补充 Antigravity `2.38.0` `/compact`（`<USER_REQUEST>`）与 `CHECKPOINT` 压缩识别：压缩后立即重置上下文水位、冷缓存 TTL 与历史编辑失败震荡/未解决报错横幅，并与 AGY-PT 遥测桥（`telemetry-bridge.mjs` / `macos/agy-pt-cdp.pl`）的 `CHECKPOINT` 摘要 Token 口径保持一致（v3.4.2）。
 - **实时额度边框（单层 / 内外双层）**
   - 自动静默解析原版 `View Usage` 实时额度池，直接用顺时针 SVG 边框长度展示剩余额度：**满额整圈显现，消耗后按比例缩短，用完时边框消失**。
   - 同一模型同时存在每周与 5 小时两个额度池时（如 Gemini 模型、Claude 和 GPT 模型），以内外两层边框同时展示（**外框绿 = 周额度**，**内框蓝 = 5h 额度**）；单池模型（如 `Gemini 4 Argon` 仅周额度）仅展示单层外框。
@@ -36,10 +37,10 @@
 
 | 文件 | 适用平台 | 作用 |
 | --- | --- | --- |
-| `periodic-model-picker.js` | macOS / Windows | 元素周期表模型选择器与输入框 HUD 核心模块（Shadow DOM 隔离，v3.4.1） |
+| `periodic-model-picker.js` | macOS / Windows | 元素周期表模型选择器与输入框 HUD 核心模块（Shadow DOM 隔离，v3.4.2） |
 | `periodic-model-config.json` | macOS / Windows | 配置文件（元素别名绑定、即将发布标记、经典模型白名单、配色与 `composerHud` 默认项） |
 | `telemetry-bridge.mjs` | macOS / Windows | 跨平台零依赖会话遥测解析与 CDP 推送桥接（支持 `--dump` 与 `--port`） |
-| `vendor/agy-dart/` | macOS / Windows | 内置离线 [agy-dart](https://github.com/zou172866/Antigravity-agy-dart)（v1.20.4，MIT，含 macOS 软链与 `rg` 路径修复） |
+| `vendor/agy-dart/` | macOS / Windows | 内置离线 [agy-dart](https://github.com/zou172866/Antigravity-agy-dart)（v1.20.4，MIT，含 macOS 兼容性、Antigravity `2.38.0` 压缩识别与仪表盘刷新修复） |
 | `macos/install.sh` | macOS | macOS 一键安装 / 更新 / 卸载脚本（自动拉取全局汉化、安装内置 `agy-dart` 并生成 `~/Applications/Antigravity PT.app`） |
 | `macos/launch-agy-pt.sh` | macOS | macOS 统一启动器（自动注入全局中文汉化 + 元素周期表 + 输入框 HUD，或联动 Antigravity-Hans） |
 | `macos/sync-hans-overlay.sh` | macOS | 从 macOS 版 `antigravity-hans-macos-*` 提取内嵌汉化并与本模块合成 `antigravity-hans-overlay.js` |

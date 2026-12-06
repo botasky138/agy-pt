@@ -2178,20 +2178,23 @@ export function createEmptyShortGapColdSummary() {
 const MILD_PRUNE_MIN_PREV_TOKENS = 12000;
 const MILD_PRUNE_KEEP_RATIO = 0.85;
 const MILD_PRUNE_MIN_DROP_TOKENS = 8000;
-const SLASH_COMPACT_RE = /^\s*\/compact(?:\s|$)/i;
+const USER_REQUEST_PREFIX_RE = /^\s*<USER_REQUEST>\s*/i;
+const SLASH_COMPACT_RE = /^\s*\/compact(?:\s|$|<\/USER_REQUEST>)/i;
 const EXPLICIT_COMPACT_TYPE_RE = /(?:COMPACT|TRUNCAT|CONTEXT_SUMMARY|CONVERSATION_SUMMARY|CONTEXT_RESET)/i;
 const COMPACTION_SUMMARY_SYSTEM_RE =
-  /(?:(?:^|\n)\s*(?:conversation\s+(?:was\s+|has\s+been\s+)?compacted|context\s+(?:was\s+|has\s+been\s+)?(?:compacted|summarized|truncated)|summary\s+of\s+(?:the\s+)?(?:previous|earlier)\s+conversation|earlier\s+conversation\s+summary|<conversation_summary>|<context_summary>|\[(?:conversation\s+)?compacted\b|\[conversation\s+summary\b)|this\s+session\s+is\s+being\s+continued\s+from\s+a\s+previous\s+conversation|the\s+conversation\s+history\s+(?:was|has\s+been)\s+(?:compacted|truncated|summarized))/i;
+  /(?:(?:^|\n)\s*(?:conversation\s+(?:was\s+|has\s+been\s+)?compacted|context\s+(?:was\s+|has\s+been\s+)?(?:compacted|summarized|truncated)|summary\s+of\s+(?:the\s+)?(?:previous|earlier)\s+conversation|earlier\s+conversation\s+summary|<conversation_summary>|<context_summary>|\[(?:conversation\s+)?compacted\b|\[conversation\s+summary\b|#\s*resuming\s+from\s+(?:a\s+)?compaction\b)|this\s+session\s+is\s+being\s+continued\s+from\s+a\s+previous\s+conversation|the\s+conversation\s+history\s+(?:was|has\s+been)\s+(?:compacted|truncated|summarized))/i;
 
 /** Check whether a user input string is an explicit `/compact` command */
 export function isSlashCompactText(text) {
-  return typeof text === "string" && SLASH_COMPACT_RE.test(text);
+  if (typeof text !== "string") return false;
+  return SLASH_COMPACT_RE.test(text.replace(USER_REQUEST_PREFIX_RE, ""));
 }
 
 function detectExplicitCompactionStep(step) {
   if (!step || typeof step !== "object") return false;
   const typeStr = String(step.type || "");
-  if (EXPLICIT_COMPACT_TYPE_RE.test(typeStr)) return true;
+  const upperType = typeStr.toUpperCase();
+  if (upperType === "CHECKPOINT" || EXPLICIT_COMPACT_TYPE_RE.test(typeStr)) return true;
   if (
     step.compacted === true ||
     step.isCompaction === true ||
@@ -2587,6 +2590,7 @@ export function analyzeTranscriptCache(steps, options = {}) {
   let compactionEpisodeKey = "";
   let pendingCompactEpisodeOpen = false;
   let pendingCompactPreCtx = 0;
+  let pendingCompactEstTokens = 0;
   let postCompactRetentionRatio = null;
   let ctxResumeCalledAfterCompact = false;
   let prevCompactPrimaryCtx = 0;
@@ -2613,6 +2617,34 @@ export function analyzeTranscriptCache(steps, options = {}) {
   const checkSlots = new Map(); // checkKey -> latest confirmed pass/fail record for that specific check identity
   const checkHistory = []; // bounded chronological check settlements (including stale late background notices)
   const MAX_CHECK_HISTORY = 20;
+
+  const extractCompactionSummaryTokens = (step) => {
+    const usage = extractStepTokenUsage(step);
+    if (usage && Number(usage.outputTokens) > 0) {
+      return Math.round(Number(usage.outputTokens));
+    }
+    const text = extractStepText(step?.content ?? step?.text);
+    if (text) {
+      const est = Number(estimateTextTokens(text)?.estTokens || 0);
+      if (est > 0) return Math.round(est);
+    }
+    return 0;
+  };
+
+  const resetPreCompactionDiagnostics = () => {
+    fileOscState.clear();
+    pendingEditFiles.clear();
+    deferredBgPasses.clear();
+    recentCallWindow.length = 0;
+    for (const [k, slot] of Array.from(checkSlots.entries())) {
+      if (slot && slot.outcome === "fail") {
+        checkSlots.delete(k);
+      }
+    }
+    if (latestCheck && (latestCheck.outcome === "fail" || latestCheck.outcome === "timeout")) {
+      latestCheck = null;
+    }
+  };
 
   const pushCheckHistory = (entry) => {
     if (!entry) return;
@@ -3217,9 +3249,11 @@ export function analyzeTranscriptCache(steps, options = {}) {
         compactionCount += 1;
         compactionEpisodeKey = latestCompactionEvent.stamp || `ep:${compactionCount}`;
         pendingCompactEpisodeOpen = true;
+        pendingCompactEstTokens = 0;
         pendingCompactPreCtx = refPrevUserCompact > 0 ? refPrevUserCompact : 0;
         postCompactRetentionRatio = null;
         ctxResumeCalledAfterCompact = false;
+        resetPreCompactionDiagnostics();
       }
       prevTurnTools = [];
       pendingToolCalls = [];
@@ -3237,6 +3271,10 @@ export function analyzeTranscriptCache(steps, options = {}) {
       const refPrevCompactCtx = stepIsSubagent ? prevCompactSubCtx : prevCompactPrimaryCtx;
       const explicitUsage = step.type === "PLANNER_RESPONSE" ? extractStepTokenUsage(step) : null;
       seenReadSignatures.clear();
+      if (step.type !== "PLANNER_RESPONSE") {
+        pendingCompactEstTokens = extractCompactionSummaryTokens(step);
+        resetPreCompactionDiagnostics();
+      }
       latestCompactionEvent = buildCompactionEvent({
         kind: "explicit_compaction_step",
         step,
@@ -3248,6 +3286,7 @@ export function analyzeTranscriptCache(steps, options = {}) {
       if (pendingCompactEpisodeOpen) {
         if (explicitUsage && explicitUsage.contextTokens > 0) {
           pendingCompactEpisodeOpen = false;
+          pendingCompactEstTokens = 0;
           countedExplicitCompactOnThisStep = true;
           const preCtx = pendingCompactPreCtx > 0 ? pendingCompactPreCtx : refPrevCompactCtx;
           postCompactRetentionRatio = preCtx > 0 ? Number((explicitUsage.contextTokens / preCtx).toFixed(4)) : null;
@@ -3260,6 +3299,7 @@ export function analyzeTranscriptCache(steps, options = {}) {
         ctxResumeCalledAfterCompact = false;
         if (explicitUsage && explicitUsage.contextTokens > 0) {
           pendingCompactEpisodeOpen = false;
+          pendingCompactEstTokens = 0;
           postCompactRetentionRatio =
             pendingCompactPreCtx > 0 ? Number((explicitUsage.contextTokens / pendingCompactPreCtx).toFixed(4)) : null;
         } else {
@@ -4040,6 +4080,41 @@ export function analyzeTranscriptCache(steps, options = {}) {
             pendingEditFiles.clear();
             deferredBgPasses.clear();
           }
+        } else if (
+          turnHasConvergingPass &&
+          !turnFailed &&
+          !turnTimedOutOnly &&
+          turnPassLeavesSameKindFailure &&
+          followingResults.length > 0
+        ) {
+          const passedTargets = new Set([...turnEditedFiles, ...pendingEditFiles]);
+          for (const ev of turnCheckEvents) {
+            if (!ev || ev.outcome !== "pass") continue;
+            if (Array.isArray(ev.files)) {
+              for (const f of ev.files) {
+                if (f) passedTargets.add(f);
+              }
+            }
+            const passId = extractCheckIdentity(ev.kind, ev.name, ev.command);
+            const passPathCands = [
+              ...(Array.isArray(passId?.pathTargets) ? passId.pathTargets : []),
+              ...(Array.isArray(passId?.targets) ? passId.targets : []),
+              ...(Array.isArray(passId?.filters) ? passId.filters : [])
+            ];
+            for (const filt of passPathCands) {
+              if (!filt || /^(?:filter|shard|narrow|script|ws|project|name|cargo-target):/.test(filt)) continue;
+              passedTargets.add(filt);
+              for (const oscKey of fileOscState.keys()) {
+                if (oscKey === filt || oscKey.endsWith(`/${filt}`) || filt.endsWith(`/${oscKey}`)) {
+                  passedTargets.add(oscKey);
+                }
+              }
+            }
+          }
+          for (const pf of passedTargets) {
+            fileOscState.delete(pf);
+            pendingEditFiles.delete(pf);
+          }
         } else if (turnEditedFiles.length > 0) {
           for (const f of turnEditedFiles) {
             pendingEditFiles.add(f);
@@ -4455,23 +4530,28 @@ export function analyzeTranscriptCache(steps, options = {}) {
         if (countedExplicitCompactOnThisStep) {
           // Same-step explicit compaction + context shrink already counted above; keep compactionCount & episodeKey intact.
           pendingCompactEpisodeOpen = false;
+          pendingCompactEstTokens = 0;
           const preCtx = pendingCompactPreCtx > 0 ? pendingCompactPreCtx : refPrevCompactCtx;
           postCompactRetentionRatio = preCtx > 0 ? Number((ctxTok / preCtx).toFixed(4)) : null;
         } else if (pendingCompactEpisodeOpen) {
           // Cluster the immediate post-/compact shrink with its triggering episode (zero double count / double inject)
           pendingCompactEpisodeOpen = false;
+          pendingCompactEstTokens = 0;
           const preCtx = pendingCompactPreCtx > 0 ? pendingCompactPreCtx : refPrevCompactCtx;
           postCompactRetentionRatio = preCtx > 0 ? Number((ctxTok / preCtx).toFixed(4)) : null;
         } else {
+          resetPreCompactionDiagnostics();
           compactionCount += 1;
           compactionEpisodeKey = latestCompactionEvent.stamp || `ep:${compactionCount}`;
           pendingCompactEpisodeOpen = false;
+          pendingCompactEstTokens = 0;
           pendingCompactPreCtx = refPrevCompactCtx > 0 ? refPrevCompactCtx : 0;
           postCompactRetentionRatio = pendingCompactPreCtx > 0 ? Number((ctxTok / pendingCompactPreCtx).toFixed(4)) : null;
           ctxResumeCalledAfterCompact = false;
         }
       } else if (pendingCompactEpisodeOpen && (!stepIsSubagent || !seenPrimaryCompactTurn)) {
         pendingCompactEpisodeOpen = false;
+        pendingCompactEstTokens = 0;
         postCompactRetentionRatio = pendingCompactPreCtx > 0 ? Number((ctxTok / pendingCompactPreCtx).toFixed(4)) : null;
       }
 
@@ -4685,6 +4765,11 @@ export function analyzeTranscriptCache(steps, options = {}) {
       : 0;
   const effectiveInputWindowTokens = Math.max(4096, windowTokens - effectiveReservedOutputTokens);
 
+  const justCompacted = Boolean(pendingCompactEpisodeOpen);
+  if (justCompacted) {
+    currentContextTokens = pendingCompactEstTokens;
+  }
+
   const warnTokens = explicitWarnTokens ?? Math.round(effectiveInputWindowTokens * WARN_WINDOW_RATIO);
   const criticalTokens = explicitCriticalTokens ?? Math.round(effectiveInputWindowTokens * CRITICAL_WINDOW_RATIO);
   const coldCompactTokens = explicitColdCompactTokens ?? Math.round(effectiveInputWindowTokens * COLD_COMPACT_WINDOW_RATIO);
@@ -4718,11 +4803,11 @@ export function analyzeTranscriptCache(steps, options = {}) {
 
   const idleSeconds =
     lastPlannerMs !== null ? Math.max(0, Math.round((nowMs - lastPlannerMs) / 1000)) : null;
-  const ttlRemainingSec =
-    idleSeconds !== null ? Math.max(0, ttlSec - idleSeconds) : null;
+  let ttlRemainingSec =
+    !justCompacted && idleSeconds !== null ? Math.max(0, ttlSec - idleSeconds) : null;
 
   let ttlStatus = "cold";
-  if (currentContextTokens >= matchedMinCacheable && idleSeconds !== null) {
+  if (!justCompacted && currentContextTokens >= matchedMinCacheable && idleSeconds !== null) {
     if (idleSeconds >= ttlSec) ttlStatus = "expired";
     else if (ttlRemainingSec <= 60) ttlStatus = "expiring";
     else ttlStatus = "warm";
@@ -4868,7 +4953,7 @@ export function analyzeTranscriptCache(steps, options = {}) {
         )
       : 0;
   const highReasoning = isHighReasoningModel(currentModel || modelProfile.id || "");
-  const { cacheTemperature, compactAdvice } = computeCacheWarmth({
+  const warmthRes = computeCacheWarmth({
     currentContextTokens,
     idleSeconds,
     ttlSec,
@@ -4886,6 +4971,8 @@ export function analyzeTranscriptCache(steps, options = {}) {
     effectiveInputWindowTokens,
     highReasoningSoftCompactRatio: explicitHighReasoningSoftCompactRatio
   });
+  let cacheTemperature = justCompacted ? "cold" : warmthRes.cacheTemperature;
+  const compactAdvice = warmthRes.compactAdvice;
 
   const stripInternalCheckFields = (rec) => {
     if (!rec || typeof rec !== "object") return null;
@@ -4925,7 +5012,7 @@ export function analyzeTranscriptCache(steps, options = {}) {
       editFailOscillations >= 2
   );
   const effectiveCompactAdvice =
-    compactAdvice === "delay_hot_cache" && hasActiveCheckIssue ? "none" : compactAdvice;
+    justCompacted || (compactAdvice === "delay_hot_cache" && hasActiveCheckIssue) ? "none" : compactAdvice;
 
   const recentTurns = allTurns.slice(-15);
   const topContextDeltas = deltaAttributions
@@ -5015,6 +5102,7 @@ export function analyzeTranscriptCache(steps, options = {}) {
     topContextDeltas,
     recentBusts: recentBusts.slice(-10),
     latestCompactionEvent,
+    justCompacted,
     compactionCount,
     compactionEpisodeKey,
     postCompactRetentionRatio,

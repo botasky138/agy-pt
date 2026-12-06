@@ -2372,9 +2372,19 @@ function parseOptionalPositiveNumber(raw) {
   return Number.isFinite(n) && n > 0 ? n : undefined;
 }
 
-function refreshWallClockTtl(diag, explicitTtlSec, highReasoningSoftCompactRatio = undefined) {
+export function refreshWallClockTtl(diag, explicitTtlSec, highReasoningSoftCompactRatio = undefined) {
   const nowMs = Date.now();
   if (!diag || !diag.lastPlannerAt) return diag ? { ...diag, serverNowMs: nowMs } : diag;
+  if (diag.justCompacted === true) {
+    return {
+      ...diag,
+      ttlRemainingSec: null,
+      ttlStatus: "cold",
+      cacheTemperature: "cold",
+      compactAdvice: "none",
+      serverNowMs: nowMs
+    };
+  }
   const safeTtl =
     parseOptionalPositiveNumber(explicitTtlSec) ??
     parseOptionalPositiveNumber(diag.cacheTtlSec) ??
@@ -2908,7 +2918,7 @@ function isSidecarConversationActive(conversationId, store, nowMs = Date.now()) 
   }
 }
 
-function getCacheDiagPayload(data, defaultConvId = "default") {
+export function getCacheDiagPayload(data, defaultConvId = "default") {
   const unboundHostTab = isUnboundSidecarHostRequest(data);
   const { scope, convId } = resolveTargetSession(data, unboundHostTab ? "default" : defaultConvId);
   const cfg = getEffectiveConfig();
@@ -3055,6 +3065,7 @@ function getCacheDiagPayload(data, defaultConvId = "default") {
       return baseKa;
     }
   };
+  const forceRefresh = data?.forceRefresh === true;
   const rawTtl = data.ttl !== undefined && data.ttl !== "" ? data.ttl : cfg.cacheTtlSec;
   const explicitTtlSec = parseOptionalPositiveNumber(rawTtl);
   const envWindowTokens = parseOptionalPositiveNumber(cfg.windowTokens);
@@ -3136,7 +3147,7 @@ function getCacheDiagPayload(data, defaultConvId = "default") {
     }
   } else {
     const now = Date.now();
-    if (now - cachedLatestScan.ts < LATEST_SCAN_TTL_MS && cachedLatestScan.path && fs.existsSync(cachedLatestScan.path)) {
+    if (!forceRefresh && now - cachedLatestScan.ts < LATEST_SCAN_TTL_MS && cachedLatestScan.path && fs.existsSync(cachedLatestScan.path)) {
       transcriptPath = cachedLatestScan.path;
     } else {
       // Fast path: check recent non-subagent leases in store before scanning brain/
@@ -3384,6 +3395,7 @@ function getCacheDiagPayload(data, defaultConvId = "default") {
     let diag;
     let parsedSteps = null;
     if (
+      !forceRefresh &&
       cached &&
       cached.mtimeMs === st.mtimeMs &&
       cached.size === st.size &&
@@ -5383,9 +5395,15 @@ export function getIslandStatePayload(
   const watermark = hasUsage && (rawWm === "critical" || rawWm === "warn") ? rawWm : "ok";
   const rawTtlMax = Number(kv?.cacheTtlSec || kv?.estimatedTtlSec || 300);
   const ttlMaxSec = Number.isFinite(rawTtlMax) && rawTtlMax >= 30 ? Math.floor(rawTtlMax) : 300;
+  const justCompacted = Boolean(kv?.justCompacted);
   const rawTtlRem = kv?.ttlRemainingSec;
   const ttlRemainingSec =
-    hasUsage && rawTtlRem !== null && rawTtlRem !== undefined && Number.isFinite(Number(rawTtlRem))
+    hasUsage &&
+    !justCompacted &&
+    kv?.ttlStatus !== "cold" &&
+    rawTtlRem !== null &&
+    rawTtlRem !== undefined &&
+    Number.isFinite(Number(rawTtlRem))
       ? Math.max(0, Math.floor(Number(rawTtlRem)))
       : -1;
   const rawKaMax = Number(kv?.ttlKeepalive?.maxCount);
@@ -5413,6 +5431,7 @@ export function getIslandStatePayload(
     activePhase,
     isBusy,
     hasUsage,
+    justCompacted,
     contextTokens,
     windowTokens,
     contextPct,
@@ -5877,7 +5896,7 @@ export function createStandaloneServer({
           return;
         }
         if (url.pathname === "/api/cache-diag" || url.pathname === "/api/kv") {
-          for (const bf of ["fromSidecarHost", "conversationConfirmed", "hostFocusEvent"]) {
+          for (const bf of ["fromSidecarHost", "conversationConfirmed", "hostFocusEvent", "forceRefresh"]) {
             const bCheck = validateOptionalBooleanField(data, bf);
             if (!bCheck.ok) {
               sendJson(res, 400, { error: bCheck.error });
@@ -6621,7 +6640,7 @@ export function registerSidecarRoutes(
     if (!data) return makeBadRequest("Request body must be a JSON object");
     const check = validateStringFields(data, ["scope", "conversationId", "sessionId", "cwd"]);
     if (!check.ok) return makeBadRequest(check.error);
-    for (const bf of ["fromSidecarHost", "conversationConfirmed", "hostFocusEvent"]) {
+    for (const bf of ["fromSidecarHost", "conversationConfirmed", "hostFocusEvent", "forceRefresh"]) {
       const bCheck = validateOptionalBooleanField(data, bf);
       if (!bCheck.ok) return makeBadRequest(bCheck.error);
     }

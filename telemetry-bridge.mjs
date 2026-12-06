@@ -167,8 +167,10 @@ export function parseTranscriptTelemetry(jsonlText, options = {}) {
       warmCacheReadSum = 0;
       pendingToolCalls = 0;
       const ctx = inp + cacheRead + cacheCreate;
-      if (ctx > 0) {
-        currentContextTokens = ctx;
+      if (ctx > 0 || out > 0) {
+        currentContextTokens = out > 0 ? out : 0;
+      } else {
+        currentContextTokens = 0;
       }
       totalInputTokens += inp + cacheCreate;
       totalCacheReadTokens += cacheRead;
